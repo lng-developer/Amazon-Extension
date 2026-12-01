@@ -1,6 +1,19 @@
 export const REPORT_POLL_INTERVAL_MS = 10_000;
 export const REPORT_POLL_MAX_ATTEMPTS = 18;
 
+export function formatCampaignSpendCsv(rows) {
+  const quote = (value) => `"${String(value ?? '').replace(/"/g, '""')}"`;
+  const lines = rows.map((row) => {
+    if (!row.campaignId || (typeof row.campaignId === 'number' && !Number.isSafeInteger(row.campaignId))) {
+      throw new Error('Amazon Ads report is missing a valid campaign ID; import stopped to prevent duplicate spend');
+    }
+    const spend = Number(row.spend);
+    if (!Number.isFinite(spend) || spend < 0) throw new Error('Amazon Ads report has invalid spend');
+    return [row.date, quote(row.campaignId), quote(row.campaignName), quote(row.state || 'ENABLED'), spend.toFixed(2)].join(',');
+  });
+  return ['Date,Campaign ID,Campaign Name,Status,Spend', ...lines].join('\n');
+}
+
 const REPORT_STATE_KEYS = new Set([
   'reportConfigurationId',
   'creationDateTime',

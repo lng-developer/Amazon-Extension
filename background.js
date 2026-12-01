@@ -8,6 +8,7 @@ import { createExtensionIdentity } from './extensionIdentity.js';
 import { parseTSV } from './orderReportParser.js';
 import {
   buildOneOffReportConfig,
+  formatCampaignSpendCsv,
   findCsvReportTemplate,
   isTerminalReportStatus,
   listAdsReportDates,
@@ -1121,7 +1122,7 @@ function buildCampaignSpendPayload({
       reportId: "CrossProgramCampaignReport",
       currencyOfView: "USD",
       endDate,
-      fields: ["campaignName", "spend", "state"],
+      fields: ["campaignId", "campaignName", "spend", "state"],
       filter: {
         and: [
           {
@@ -1185,26 +1186,13 @@ async function fetchAllCampaignSpend(
   }
 
   return all
-    .filter((r) => Number(r.spend ?? 0) > 0)
     .map((r) => ({
+      campaignId: r.campaignId,
       campaignName: r.campaignName ?? "",
       date: startDate,
       spend: Number(r.spend ?? 0),
       state: r.state ?? "",
     }));
-}
-
-function formatCampaignSpendCsv(rows) {
-  const header = "Date,Campaign Name,Status,Spend";
-  const lines = rows.map((r) =>
-    [
-      r.date,
-      `"${String(r.campaignName || "").replace(/"/g, '""')}"`,
-      r.state || "ENABLED",
-      Number(r.spend || 0).toFixed(2),
-    ].join(",")
-  );
-  return [header, ...lines].join("\n");
 }
 
 async function adsReportingViaContentScript(operation, payload, options = {}) {

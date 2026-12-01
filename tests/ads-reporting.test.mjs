@@ -2,6 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import {
   buildOneOffReportConfig,
+  formatCampaignSpendCsv,
   isTerminalReportStatus,
   shouldFailReportStatus,
 } from '../adsReporting.js';
@@ -15,6 +16,18 @@ const template = {
   linkedAccounts: [{ advertiserAccountId: 'account-id' }],
   period: { datePeriod: { startDate: '2026-08-01', endDate: '2026-08-01' } },
 };
+
+test('campaign CSV preserves stable IDs, escaped names and zero-spend corrections', () => {
+  const csv = formatCampaignSpendCsv([{ date: '2026-11-08', campaignId: '12345678901234567890', campaignName: 'J2608-"new",name', state: 'PAUSED', spend: 0 }]);
+  assert.equal(csv, 'Date,Campaign ID,Campaign Name,Status,Spend\n2026-11-08,"12345678901234567890","J2608-""new"",name","PAUSED",0.00');
+});
+
+test('campaign CSV fails rather than uploading unstable or imprecise identities', () => {
+  for (const campaignId of [undefined, '', Number.MAX_SAFE_INTEGER + 1]) {
+    assert.throws(() => formatCampaignSpendCsv([{ campaignId, spend: 1 }]), /campaign ID/);
+  }
+  assert.throws(() => formatCampaignSpendCsv([{ campaignId: '123', spend: NaN }]), /invalid spend/);
+});
 
 test('builds a bounded CSV report without retained report state', () => {
   const report = buildOneOffReportConfig(template, '2026-08-20', '2026-08-23');
