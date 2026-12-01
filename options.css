@@ -18,6 +18,16 @@
   --radius-lg: 14px;
 }
 
+.ads-preview-total { font-size: 16px; font-weight: 700; }
+.ads-preview-table { max-height: 280px; overflow: auto; margin: 12px 0; border: 1px solid var(--border); border-radius: var(--radius-sm); }
+.ads-preview-table table { width: 100%; border-collapse: collapse; font-size: 12px; }
+.ads-preview-table caption { text-align: left; padding: 8px; font-weight: 600; }
+.ads-preview-table th { position: sticky; top: 0; background: var(--surface-alt); text-align: left; }
+.ads-preview-table th, .ads-preview-table td { padding: 8px; border-bottom: 1px solid var(--border); vertical-align: top; }
+.ads-preview-table td { overflow-wrap: anywhere; min-width: 70px; }
+.ads-preview-table td:last-child { text-align: right; white-space: nowrap; font-variant-numeric: tabular-nums; }
+.ads-preview-table:focus-visible { outline: 2px solid var(--border-focus); }
+
 * {
   box-sizing: border-box;
 }

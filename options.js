@@ -1,6 +1,7 @@
 import { DEFAULT_ENVIRONMENTS, normalizeBaseUrl, resolveDevelopmentApiUrl } from './config.js';
 import { buildActivityRuns, createExtensionLogger, formatVietnamTime } from './extensionLogger.js';
 import { ORDER_IMPORT_PROGRESS_KEY } from './orderImportProgress.js';
+import { ADS_PREVIEW_KEY, mountAdsPreview } from './adsPreview.js';
 
 const $ = (selector) => document.querySelector(selector);
 const log = (message) => { $('#log').textContent = message; };
@@ -146,19 +147,24 @@ async function send(type, payload = {}) {
       ? `Failed: ${result.error || 'Unknown error'}`
       : result?.skipped
         ? `Skipped: ${result.reason || 'Already handled'}`
-        : 'Started.');
+        : result?.preview ? 'Preview ready. No Ads data imported.' : 'Started.');
+  } catch (error) {
+    log(`Failed: ${error?.message || String(error)}`);
   } finally {
     if (button?.tagName === 'BUTTON') button.disabled = false;
   }
 }
 
 document.addEventListener('DOMContentLoaded', async () => {
-  const all = await chrome.storage.local.get(['activeEnvironment', 'ingestEnvironments']);
+  const all = await chrome.storage.local.get(['activeEnvironment', 'ingestEnvironments', ADS_PREVIEW_KEY]);
   const environment = 'development';
   $('#environment').value = environment;
   fill(readConfig(all));
-  $('#adsDateFrom').value = today();
-  $('#adsDateTo').value = today();
+  $('#adsDateFrom').value = all[ADS_PREVIEW_KEY]?.dateFrom || today();
+  $('#adsDateTo').value = all[ADS_PREVIEW_KEY]?.dateTo || today();
+  const adsPreview = mountAdsPreview(document, chrome.storage.local);
+  await adsPreview.refresh();
+  chrome.storage.onChanged.addListener((changes) => { if (changes[ADS_PREVIEW_KEY]) void adsPreview.refresh(); });
   tabs.forEach((tab) => tab.addEventListener('click', () => activateTab(tab.dataset.tab)));
   $('#btnSave').addEventListener('click', () => void save());
   $('#btnCheckNow').addEventListener('click', async () => { try { await sendMessageWithTimeout({ type: 'HEARTBEAT_NOW' }); } catch (error) { log(`Heartbeat failed: ${error?.message || String(error)}`); } await renderConnectionStatus(); });

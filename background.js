@@ -6,6 +6,7 @@ import { createExtensionLogger } from "./extensionLogger.js";
 import { ORDER_IMPORT_PROGRESS_KEY, createOrderImportProgress } from './orderImportProgress.js';
 import { createExtensionIdentity } from './extensionIdentity.js';
 import { parseTSV } from './orderReportParser.js';
+import { ADS_PREVIEW_KEY, ADS_PREVIEW_MAX_ROWS } from './adsPreview.js';
 import {
   buildOneOffReportConfig,
   formatCampaignSpendCsv,
@@ -1159,10 +1160,11 @@ async function fetchAllCampaignSpend(
   );
 
   const report0 = firstJson?.report || firstJson?.data?.report || {};
-  const count = report0?.numberOfRecords ?? 0;
+  const count = Number(report0?.numberOfRecords ?? 0);
   const rows1 = Array.isArray(report0?.data) ? report0.data : [];
 
-  if (count === 0 || rows1.length === 0) return [];
+  if (count === 0 && rows1.length === 0) return [];
+  if (!rows1.length) throw new Error('Amazon Ads returned an incomplete report. Retry before importing');
 
   const totalPages = Math.ceil(count / pageSize);
   let all = rows1;
@@ -1180,11 +1182,12 @@ async function fetchAllCampaignSpend(
     );
     const report = js?.report || js?.data?.report || {};
     const more = Array.isArray(report?.data) ? report.data : [];
-    if (!more.length) break;
+    if (!more.length) throw new Error('Amazon Ads returned an incomplete report. Retry before importing');
     all = all.concat(more);
     await delayMs(200);
   }
 
+  if (all.length !== count) throw new Error('Amazon Ads report row count does not match. Retry before importing');
   return all
     .map((r) => ({
       campaignId: r.campaignId,
@@ -1266,7 +1269,16 @@ async function downloadAdsReportCsv(configurationId, lock) {
 
 async function runExportAdsSpend({ dateFrom, dateTo, dryRun = false, preview = false }) {
   if ((await getCfg()).ingestUrl !== DEFAULT_ENVIRONMENTS.development.ingestUrl) throw new Error("Ads import is restricted to Development");
-  return withAdsApiLock("IMPORT_ADS_SPEND", (lock) => runExportAdsSpendLocked({ dateFrom, dateTo, dryRun, preview }, lock), { createTaskTab: true });
+  return withAdsApiLock("IMPORT_ADS_SPEND", async (lock) => {
+    const dates = listAdsReportDates(dateFrom, dateTo);
+    if (preview) await chrome.storage.local.set({ [ADS_PREVIEW_KEY]: { state: 'LOADING', dateFrom, dateTo, dates, completedDays: 0 } });
+    try {
+      return await runExportAdsSpendLocked({ dateFrom, dateTo, dryRun, preview }, lock);
+    } catch (error) {
+      if (preview) await chrome.storage.local.set({ [ADS_PREVIEW_KEY]: { state: 'FAILED', error: error.message, dateFrom, dateTo } });
+      throw error;
+    }
+  }, { createTaskTab: true });
 }
 
 async function fetchTransactionsCsvFromAmazon({ dateFrom, dateTo, onPage }) {
@@ -1849,6 +1861,7 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
   try {
     let rows = 0;
     let lastIngest;
+    const previewRows = [];
     for (const date of dates) {
       await extensionLogger.logInfo('[IMPORT_ADS_SPEND] Processing campaign spend for date', { ...activityContext, date, preview, dryRun });
       let csv = null;
@@ -1857,6 +1870,10 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
         const rows = await fetchAllCampaignSpend(date, date, 300, false, lock);
         csv = formatCampaignSpendCsv(rows);
         directRowCount = rows.length;
+        if (preview) {
+          if (previewRows.length + rows.length > ADS_PREVIEW_MAX_ROWS) throw new Error('Preview is too large. Choose a shorter date range');
+          previewRows.push(...rows);
+        }
         await extensionLogger.logInfo('[IMPORT_ADS_SPEND] Direct retrieveReport retrieved campaign rows', { ...activityContext, date, count: directRowCount });
       } catch (directError) {
         await extensionLogger.logInfo('[IMPORT_ADS_SPEND] Direct retrieveReport failed', { ...activityContext, date, error: directError?.message });
@@ -1864,7 +1881,10 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
         throw directError;
       }
       const filename = `ads-report-${date}.csv`;
-      if (preview) continue;
+      if (preview) {
+        await chrome.storage.local.set({ [ADS_PREVIEW_KEY]: { state: 'LOADING', dateFrom, dateTo, dates, completedDays: dates.indexOf(date) + 1 } });
+        continue;
+      }
       lastIngest = await postFileTo(adsSpendUrl, {
         salesChannelCode: "AMAZON",
         marketplaceCode: marketplaceCode || "US",
@@ -1876,6 +1896,11 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
       rows += Number(lastIngest?.data?.rowCount || 0);
     }
 
+    if (preview) {
+      await chrome.storage.local.set({ [ADS_PREVIEW_KEY]: { state: 'READY', dateFrom, dateTo, dates, rows: previewRows, loadedAt: new Date().toISOString() } });
+      await extensionLogger.logTaskCompleted(activityContext, { duration: Date.now() - startTime }, 'Ads preview ready. No Ads data imported.');
+      return { ok: true, preview: true, rows: previewRows.length, processedDays: dates.length };
+    }
     const endTime = Date.now();
 
     // Log task completed
