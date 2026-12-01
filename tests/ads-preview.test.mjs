@@ -98,3 +98,39 @@ test('incomplete Amazon pagination fails instead of returning partial spend', as
   vm.runInContext(source, context);
   await assert.rejects(context.fetchAllCampaignSpend('2026-11-01', '2026-11-01', 1), /incomplete report/);
 });
+
+test('fetchAllCampaignSpend sorts spend DESC, stops early at zero spend, and deduplicates', async () => {
+  const payloadSource = background.slice(background.indexOf('function buildCampaignSpendPayload('), background.indexOf('async function fetchAllCampaignSpend('));
+  const fetchSource = background.slice(background.indexOf('async function fetchAllCampaignSpend('), background.indexOf('async function adsReportingViaContentScript('));
+  const calls = [];
+  const context = vm.createContext({
+    fetchAdsJsonCS: async (payload) => {
+      calls.push(payload);
+      return {
+        report: {
+          numberOfRecords: 1308,
+          data: [
+            { campaignId: 'c1', campaignName: 'J2608-one', spend: 12.5, state: 'ENABLED' },
+            { campaignId: 'c1', campaignName: 'J2608-one', spend: 12.5, state: 'ENABLED' },
+            { campaignId: 'c2', campaignName: 'J2608-zero', spend: 0, state: 'PAUSED' },
+          ],
+        },
+      };
+    },
+    delayMs: async () => {},
+  });
+  vm.runInContext(`${payloadSource}\n${fetchSource}`, context);
+  const rows = await context.fetchAllCampaignSpend('2026-11-01', '2026-11-01', 300);
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].reportConfig.sort.sortField, 'spend');
+  assert.equal(calls[0].reportConfig.sort.sortOrder, 'DESC');
+  assert.deepEqual(JSON.parse(JSON.stringify(rows)), [{ campaignId: 'c1', campaignName: 'J2608-one', date: '2026-11-01', spend: 12.5, state: 'ENABLED' }]);
+});
+
+test('normal imports pass reconcileMissingToZero and reportDate to backend', async () => {
+  const h = harness(async (date) => [{ date, campaignId: '123', campaignName: 'J2608-campaign', spend: 0 }]);
+  await h.run({ dateFrom: '2026-11-01', dateTo: '2026-11-01' });
+  assert.equal(h.uploads[0][1].reconcileMissingToZero, true);
+  assert.equal(h.uploads[0][1].reportDate, '2026-11-01');
+  assert.equal(h.uploads[0][1].file, 'Date,Campaign ID,Campaign Name,Status,Spend');
+});
