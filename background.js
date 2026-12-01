@@ -1135,6 +1135,10 @@ function buildCampaignSpendPayload({
         ],
       },
       offsetPagination: { size, offset },
+      sort: {
+        sortField: "spend",
+        sortOrder: "DESC",
+      },
       startDate,
       timeUnits: [timeUnit],
     },
@@ -1148,15 +1152,16 @@ async function fetchAllCampaignSpend(
   isCheckCampain = false,
   options = {}
 ) {
+  const effectivePageSize = Math.max(1, Math.min(pageSize, 300));
   const firstJson = await fetchAdsJsonCS(
     buildCampaignSpendPayload({
       startDate,
       endDate,
-      size: Math.max(1, Math.min(pageSize, 300)),
+      size: effectivePageSize,
       offset: 0,
       isCheckCampain,
     }),
-    { ...options, isCheckCampain, pageOffset: 0, pageSize: Math.max(1, Math.min(pageSize, 300)) }
+    { ...options, isCheckCampain, pageOffset: 0, pageSize: effectivePageSize }
   );
 
   const report0 = firstJson?.report || firstJson?.data?.report || {};
@@ -1166,36 +1171,55 @@ async function fetchAllCampaignSpend(
   if (count === 0 && rows1.length === 0) return [];
   if (!rows1.length) throw new Error('Amazon Ads returned an incomplete report. Retry before importing');
 
-  const totalPages = Math.ceil(count / pageSize);
+  const reachedZeroSpend = (pageRows) => pageRows.some((r) => Number(r.spend ?? 0) <= 0);
+  let stoppedEarly = reachedZeroSpend(rows1);
+
+  const totalPages = Math.ceil(count / effectivePageSize);
   let all = rows1;
 
-  for (let page = 1; page < totalPages; page++) {
+  for (let page = 1; page < totalPages && !stoppedEarly; page++) {
     const js = await fetchAdsJsonCS(
       buildCampaignSpendPayload({
         startDate,
         endDate,
-        size: pageSize,
-        offset: page * pageSize,
+        size: effectivePageSize,
+        offset: page * effectivePageSize,
         isCheckCampain,
       }),
-      { ...options, isCheckCampain, pageOffset: page * pageSize, pageSize }
+      { ...options, isCheckCampain, pageOffset: page * effectivePageSize, pageSize: effectivePageSize }
     );
     const report = js?.report || js?.data?.report || {};
     const more = Array.isArray(report?.data) ? report.data : [];
     if (!more.length) throw new Error('Amazon Ads returned an incomplete report. Retry before importing');
     all = all.concat(more);
+    if (reachedZeroSpend(more)) {
+      stoppedEarly = true;
+      break;
+    }
     await delayMs(200);
   }
 
-  if (all.length !== count) throw new Error('Amazon Ads report row count does not match. Retry before importing');
-  return all
-    .map((r) => ({
+  if (!stoppedEarly && all.length !== count) {
+    throw new Error('Amazon Ads report row count does not match. Retry before importing');
+  }
+
+  const seen = new Set();
+  const positiveRows = [];
+  for (const r of all) {
+    const spend = Number(r.spend ?? 0);
+    if (!(spend > 0)) continue;
+    const key = r.campaignId ? String(r.campaignId) : String(r.campaignName ?? "");
+    if (seen.has(key)) continue;
+    seen.add(key);
+    positiveRows.push({
       campaignId: r.campaignId,
       campaignName: r.campaignName ?? "",
       date: startDate,
-      spend: Number(r.spend ?? 0),
+      spend,
       state: r.state ?? "",
-    }));
+    });
+  }
+  return positiveRows;
 }
 
 async function adsReportingViaContentScript(operation, payload, options = {}) {
@@ -1868,11 +1892,12 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
       let directRowCount = 0;
       try {
         const rows = await fetchAllCampaignSpend(date, date, 300, false, lock);
-        csv = formatCampaignSpendCsv(rows);
-        directRowCount = rows.length;
+        const positiveRows = rows.filter((row) => Number(row.spend ?? 0) > 0);
+        csv = formatCampaignSpendCsv(positiveRows);
+        directRowCount = positiveRows.length;
         if (preview) {
           if (previewRows.length + rows.length > ADS_PREVIEW_MAX_ROWS) throw new Error('Preview is too large. Choose a shorter date range');
-          previewRows.push(...rows);
+          previewRows.push(...positiveRows);
         }
         await extensionLogger.logInfo('[IMPORT_ADS_SPEND] Direct retrieveReport retrieved campaign rows', { ...activityContext, date, count: directRowCount });
       } catch (directError) {
@@ -1889,6 +1914,8 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
         salesChannelCode: "AMAZON",
         marketplaceCode: marketplaceCode || "US",
         dryRun,
+        reconcileMissingToZero: true,
+        reportDate: date,
         sourceRef: `ads-report-${date}`,
         filename,
         file: csv,
