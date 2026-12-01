@@ -111,6 +111,29 @@
         <button id="btnDryRunAds" class="btn btn-secondary" type="button">Dry-run / Test</button>
         <button id="btnExportAds" class="btn btn-primary" type="button">Import Ads spend</button>
       </div>
+      <p>Import fetches fresh data for the full selected date range. The seller filter below only changes the preview.</p>
+    </div>
+    <div class="card" aria-label="Ads preview">
+      <h3>Preview before import</h3>
+      <p id="adsPreviewStatus" role="status" aria-live="polite"></p>
+      <div id="adsPreviewDetails" hidden>
+        <div class="form-group">
+          <label for="adsPreviewSeller">Seller (from campaign name)</label>
+          <select id="adsPreviewSeller"><option value="">All sellers</option></select>
+        </div>
+        <p id="adsPreviewTotal" class="ads-preview-total" aria-live="polite"></p>
+        <div class="ads-preview-table" tabindex="0" role="region" aria-label="Daily spend totals">
+          <table><caption>Daily totals · USD</caption><thead><tr><th scope="col">Date</th><th scope="col">Rows</th><th scope="col">Spend</th></tr></thead><tbody id="adsPreviewDaily"></tbody></table>
+        </div>
+        <div class="ads-preview-table" tabindex="0" role="region" aria-label="Campaign spend details">
+          <table><caption>Campaign details · USD</caption><thead><tr><th scope="col">Date</th><th scope="col">Seller</th><th scope="col">Campaign ID</th><th scope="col">Campaign name</th><th scope="col">Status</th><th scope="col">Spend</th></tr></thead><tbody id="adsPreviewRows"></tbody></table>
+        </div>
+        <div class="btn-group">
+          <button id="adsPreviewPrevious" class="btn btn-secondary" type="button">Previous</button>
+          <span id="adsPreviewPage" role="status"></span>
+          <button id="adsPreviewNext" class="btn btn-secondary" type="button">Next</button>
+        </div>
+      </div>
     </div>
   </section>
 

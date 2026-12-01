@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { DEFAULT_ENVIRONMENTS } from "../config.js";
 
 const root = new URL("..", import.meta.url);
