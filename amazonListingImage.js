@@ -1,5 +1,8 @@
 const IMAGE_LIMIT = 10 * 1024 * 1024;
 const IMAGE_PATH = '/api/integration/listing-image-sync';
+const ADS_CAMPAIGNS_URL = 'https://advertising.amazon.com/cm/campaigns';
+const MAX_WORKER_TABS = 2;
+const MAX_BATCH_ITEMS = 25;
 const fatalCodes = new Set(['AMAZON_CHALLENGE', 'AMAZON_AUTH_REQUIRED', 'AMAZON_RATE_LIMIT']);
 const imageError = (code, message) => Object.assign(new Error(message), { code });
 const TAB_KEY = 'listingImageWorkerTabs';
@@ -9,8 +12,13 @@ async function tabLog(logger, record, outcome) {
   catch { /* Logging must not prevent cleanup. */ }
 }
 
-export async function cleanupListingImageTabs({ chromeApi = chrome, logger } = {}) {
-  const records = (await chromeApi.storage.session.get(TAB_KEY))[TAB_KEY] || {};
+export async function cleanupListingImageTabs({ chromeApi = chrome, logger, ownedTabs = new Map() } = {}) {
+  const session = await chromeApi.storage.session.get(TAB_KEY).catch(error => {
+    if (!ownedTabs.size) throw error;
+    return {};
+  });
+  const records = session[TAB_KEY] || {};
+  for (const [id, record] of ownedTabs) records[id] = record;
   for (const [key, record] of Object.entries(records)) {
     try {
       let tab;
@@ -25,7 +33,7 @@ export async function cleanupListingImageTabs({ chromeApi = chrome, logger } = {
             && url.pathname === `/dp/${record.asin}`;
         } catch { return false; }
       };
-      const owned = tab && matches(tab.url) && (!tab.pendingUrl || matches(tab.pendingUrl));
+      const owned = tab && (ownedTabs.has(record.tabId) || (matches(tab.url) && (!tab.pendingUrl || matches(tab.pendingUrl))));
       if (owned) await chromeApi.tabs.remove(record.tabId);
       await tabLog(logger, record, !tab ? 'ALREADY_CLOSED' : owned ? 'CLOSED' : 'SKIPPED_NAVIGATED');
       delete records[key];
@@ -33,7 +41,9 @@ export async function cleanupListingImageTabs({ chromeApi = chrome, logger } = {
       await tabLog(logger, record, 'CLOSE_FAILED');
     }
   }
-  await chromeApi.storage.session.set({ [TAB_KEY]: records });
+  await chromeApi.storage.session.set({ [TAB_KEY]: records }).catch(error => {
+    if (!ownedTabs.size) throw error;
+  });
 }
 
 // Self-contained: Chrome serializes this function into the product page.
@@ -114,6 +124,40 @@ async function backendRequest(fetchImpl, url, token, signal, body) {
   return payload?.data;
 }
 
+async function ensureAdsTab(chromeApi, preferredId) {
+  const tabs = await chromeApi.tabs.query({ url: 'https://advertising.amazon.com/*' });
+  return tabs.find(tab => tab.id === preferredId)
+    || tabs.find(tab => tab.active)
+    || tabs.find(tab => tab.url?.startsWith(ADS_CAMPAIGNS_URL))
+    || tabs[0]
+    || chromeApi.tabs.create({ url: ADS_CAMPAIGNS_URL, active: false });
+}
+
+async function readReadyImage({ chromeApi, tabId, asin, delay, signal }) {
+  for (let attempt = 0; attempt < 120; attempt++) {
+    signal.throwIfAborted();
+    const tab = await chromeApi.tabs.get(tabId);
+    if (!tab.pendingUrl && tab.url && tab.url !== 'about:blank') {
+      let image;
+      try {
+        const execution = await chromeApi.scripting.executeScript({
+          target: { tabId }, injectImmediately: true, func: inspectListingMainImage, args: [asin],
+        });
+        image = execution?.[0]?.result;
+      } catch (error) {
+        // A navigation can replace the document between tabs.get and the injection.
+        if (tab.status === 'complete' || !/frame|document|about:blank/i.test(error.message)) throw error;
+      }
+      if (image?.errorCode && (tab.status === 'complete' || fatalCodes.has(image.errorCode))) {
+        throw imageError(image.errorCode, image.errorMessage);
+      }
+      if (image?.sourceUrl) return image;
+    }
+    if (attempt < 119) await delay(500);
+  }
+  throw imageError('IMAGE_NOT_FOUND', 'MAIN image or exact ASIN did not become available within 60 seconds');
+}
+
 export async function runListingImageBatch({ base, token, client, command, leaseToken, onProgress, logger,
   chromeApi = chrome, fetchImpl = fetch, delay = ms => new Promise(resolve => setTimeout(resolve, ms)),
 }) {
@@ -121,91 +165,139 @@ export async function runListingImageBatch({ base, token, client, command, lease
   const lease = { clientId: client.clientId, leaseToken };
   const controller = new AbortController();
   const signal = controller.signal;
-  let ownedTab;
+  let adsTab;
   let renewing = false;
-  let leaseError;
   let importedCount = 0;
   let failedCount = 0;
-  let tabRecoveries = 0;
+  const ownedTabs = new Map();
+  const reservedItems = new Set();
+  const paused = new Error('Listing image job was paused');
+  let tabWrites = Promise.resolve();
   const renew = async () => {
-    if (renewing || leaseError) return;
+    if (renewing || signal.aborted) return;
     renewing = true;
     try { await onProgress({stage:'LISTING_IMAGES'}); }
-    catch(error) { leaseError = error; controller.abort(error); }
+    catch(error) { controller.abort(error); }
     finally { renewing = false; }
   };
-  const checkLease = () => { if (leaseError) throw leaseError; signal.throwIfAborted(); };
-  await renew(); checkLease();
-  const timer = setInterval(() => { void renew(); }, 30000);
   const request = (path, body) => backendRequest(fetchImpl, `${root}${path}`, token, signal, body);
-  try {
-    const handled = new Set();
-    for (let index=0; index<25; index++) {
-      checkLease();
-      const state = await request('/items/query', lease);
-      if (state?.status === 'PAUSED') break;
-      if (!Array.isArray(state?.items)) throw new Error('Invalid image sync batch response');
-      const item = state.items.find(value => !handled.has(value.id));
-      if (!item) break;
+  async function queryItems() {
+    signal.throwIfAborted();
+    const state = await request('/items/query', lease);
+    if (state?.status === 'PAUSED') throw paused;
+    if (!Array.isArray(state?.items)) throw new Error('Invalid image sync batch response');
+    return state;
+  }
+  function reserveItem(state) {
+    signal.throwIfAborted();
+    if (reservedItems.size >= MAX_BATCH_ITEMS) return null;
+    const item = state.items.find(value => !reservedItems.has(value.id));
+    if (item) reservedItems.add(item.id);
+    return item;
+  }
+  async function rememberTab(tab, asin) {
+    ownedTabs.set(tab.id, { tabId: tab.id, commandId: command.id, asin });
+    // Both workers update a shared session record used for restart recovery.
+    tabWrites = tabWrites.then(async () => {
+      const records = (await chromeApi.storage.session.get(TAB_KEY))[TAB_KEY] || {};
+      await chromeApi.storage.session.set({ [TAB_KEY]: { ...records, ...Object.fromEntries(ownedTabs) } });
+    });
+    await tabWrites;
+  }
+  async function pauseBatch(error) {
+    signal.throwIfAborted();
+    controller.abort(error);
+    // Stop the sibling before notifying the server, but let the pause request finish.
+    await backendRequest(fetchImpl, `${root}/pause`, token, AbortSignal.timeout(10000), {
+      ...lease, errorMessage: error.message.slice(0, 1000),
+    });
+    throw error;
+  }
+  async function worker(initialState, active) {
+    let state = initialState;
+    let tab;
+    let tabRecoveries = 0;
+    for (let item = reserveItem(state); item; item = reserveItem(state)) {
       if (item.marketplaceCode !== 'US' || !/^[A-Z0-9]{10}$/.test(item.asin)) throw new Error('Unsupported listing identity in image sync batch');
-      let image;
-      let blob;
-      try {
-        const productUrl = `https://www.amazon.com/dp/${item.asin}`;
-        if (!ownedTab) ownedTab = await chromeApi.tabs.create({url:productUrl,active:true});
-        else await chromeApi.tabs.update(ownedTab.id,{url:productUrl});
-        const records = (await chromeApi.storage.session.get(TAB_KEY))[TAB_KEY] || {};
-        records[ownedTab.id] = { tabId: ownedTab.id, commandId: command.id, asin: item.asin };
-        await chromeApi.storage.session.set({ [TAB_KEY]: records });
-        for (let attempt=0; attempt<120; attempt++) {
-          checkLease();
-          if ((await chromeApi.tabs.get(ownedTab.id)).status === 'complete') {
-            const execution = await chromeApi.scripting.executeScript({target:{tabId:ownedTab.id},func:inspectListingMainImage,args:[item.asin]});
-            image = execution?.[0]?.result;
-            if (image?.errorCode) throw imageError(image.errorCode, image.errorMessage);
-            if (image?.sourceUrl) break;
-          }
-          if (attempt === 119) throw imageError('IMAGE_NOT_FOUND', 'MAIN image or exact ASIN did not become available within 60 seconds');
-          await delay(500);
-        }
-        blob = await downloadListingImage(image.sourceUrl, { fetchImpl, signal });
-      } catch(error) {
-        checkLease();
-        if (fatalCodes.has(error.code)) {
-          await request('/pause',{...lease,errorMessage:error.message.slice(0,1000)});
-          throw error;
-        }
-        if (ownedTab) {
-          try { await chromeApi.tabs.get(ownedTab.id); }
-          catch {
-            if (tabRecoveries < 1) {
-              tabRecoveries++;
-              ownedTab = null;
-              index--;
-              continue; // Re-query the parent and retry the same unacknowledged item.
-            }
-            await request('/pause',{...lease,errorMessage:'Amazon worker tab is unavailable. Resume to open a new tab.'});
-            throw imageError('AMAZON_TAB_UNAVAILABLE', 'Amazon worker tab is unavailable. Resume to open a new tab.');
-          }
-        }
-        await request(`/items/${encodeURIComponent(item.id)}/result`,{...lease,asin:item.asin,errorCode:error.code || 'IMAGE_FETCH_FAILED',errorMessage:error.message.slice(0,1000)});
-        failedCount++; handled.add(item.id); continue;
+      const path = `/items/${encodeURIComponent(item.id)}`;
+      if (state.itemProgress) {
+        const started = await request(`${path}/start`, lease);
+        if (started?.status === 'PAUSED') throw paused;
+        if (started?.status !== 'IN_PROGRESS') throw new Error('Backend did not acknowledge the image start');
       }
-      checkLease();
-      const form = new FormData();
-      for(const [key,value] of Object.entries({...lease,asin:item.asin,sourceUrl:image.sourceUrl})) form.append(key,value);
-      const extension = {'image/jpeg':'jpg','image/png':'png','image/webp':'webp'}[blob.type];
-      form.append('file',blob,`${item.asin}.${extension}`);
-      const result = await request(`/items/${encodeURIComponent(item.id)}/result`,form);
+      let image, blob, failure;
+      for (;;) {
+        signal.throwIfAborted();
+        try {
+          const url = `https://www.amazon.com/dp/${item.asin}`;
+          if (!tab) {
+            tab = await chromeApi.tabs.create({ url, active, ...(Number.isInteger(adsTab.windowId) ? { windowId: adsTab.windowId } : {}) });
+            await rememberTab(tab, item.asin);
+          } else {
+            await rememberTab(tab, item.asin);
+            await chromeApi.tabs.update(tab.id, { url });
+          }
+          image = await readReadyImage({ chromeApi, tabId: tab.id, asin: item.asin, delay, signal });
+          blob = await downloadListingImage(image.sourceUrl, { fetchImpl, signal });
+          break;
+        } catch (error) {
+          signal.throwIfAborted();
+          if (fatalCodes.has(error.code)) await pauseBatch(error);
+          if (tab && !await chromeApi.tabs.get(tab.id).catch(() => null)) {
+            if (tabRecoveries++ === 0) { tab = null; continue; }
+            await pauseBatch(imageError('AMAZON_TAB_UNAVAILABLE', 'Amazon worker tab is unavailable. Resume to open a new tab.'));
+          }
+          failure = error;
+          break;
+        }
+      }
+      signal.throwIfAborted();
+      let body;
+      if (failure) {
+        body = { ...lease, asin: item.asin, errorCode: failure.code || 'IMAGE_FETCH_FAILED', errorMessage: failure.message.slice(0, 1000) };
+      } else {
+        body = new FormData();
+        for (const [key, value] of Object.entries({ ...lease, asin: item.asin, sourceUrl: image.sourceUrl })) body.append(key, value);
+        const extension = { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp' }[blob.type];
+        body.append('file', blob, `${item.asin}.${extension}`);
+      }
+      const result = await request(`${path}/result`, body);
       if (!['SUCCEEDED','UNCHANGED','SKIPPED','FAILED'].includes(result?.status)) throw new Error('Backend did not acknowledge image result');
       if (result.status === 'FAILED') failedCount++;
       else if (result.status === 'SUCCEEDED' || result.status === 'UNCHANGED') importedCount++;
-      handled.add(item.id);
+      state = await queryItems();
     }
-    return {importedCount,failedCount};
+  }
+  await renew();
+  signal.throwIfAborted();
+  const timer = setInterval(() => { void renew(); }, 30000);
+  try {
+    const state = await queryItems();
+    const workerCount = Math.min(MAX_WORKER_TABS, state.items.length);
+    if (workerCount) {
+      adsTab = await ensureAdsTab(chromeApi);
+      await Promise.allSettled(Array.from({ length: workerCount }, (_, index) =>
+        worker(state, index === 0).catch(error => controller.abort(error)),
+      ));
+      signal.throwIfAborted();
+    }
+    return { importedCount, failedCount };
+  } catch (error) {
+    if (error === paused) return { importedCount, failedCount };
+    throw error;
   } finally {
     clearInterval(timer);
     controller.abort();
-    await cleanupListingImageTabs({ chromeApi, logger });
+    try {
+      if (ownedTabs.size) await cleanupListingImageTabs({ chromeApi, logger, ownedTabs });
+    } finally {
+      if (adsTab) {
+        try {
+          const target = await ensureAdsTab(chromeApi, adsTab.id);
+          await chromeApi.tabs.update(target.id, { active: true });
+          if (Number.isInteger(target.windowId)) await chromeApi.windows?.update(target.windowId, { focused: true });
+        } catch { /* Focus restoration must not replace the job result. */ }
+      }
+    }
   }
 }
