@@ -74,6 +74,7 @@ export function buildActivityRuns(events = [], { now = Date.now(), commands = []
     if (context.dateFrom) run.dateFrom = context.dateFrom;
     if (context.dateTo) run.dateTo = context.dateTo;
     run.events.push(event);
+    if (run.type === 'IMPORT_NEW_ORDERS' && context.orderReportQueued === true) run.orderReportQueued = true;
     if (context.backendConfirmed && terminalStatuses.includes(context.activityStatus)) run.confirmedStatus = context.activityStatus;
     if (context.activityStatus === 'FAILED' || event.level === 'error') {
       run.status = 'FAILED';
@@ -101,7 +102,9 @@ export function buildActivityRuns(events = [], { now = Date.now(), commands = []
     } else if (command) {
       run.status = [...terminalStatuses, 'QUEUED', 'CLAIMED', 'RUNNING', 'WAITING_AMAZON'].includes(command.status) ? command.status : 'UNKNOWN';
       if (['RUNNING', 'CLAIMED'].includes(run.status) && !(Date.parse(command.leaseExpiresAt) > now)) run.status = 'UNKNOWN';
-      run.error = command.errorMessage || null;
+      const orderCompletionError = run.orderReportQueued && run.status !== 'SUCCEEDED'
+        && run.events.at(-1)?.context?.activityStatus === 'FAILED' ? run.error : null;
+      run.error = command.errorMessage || orderCompletionError;
     } else if (run.status === 'RUNNING' && now - Date.parse(run.events.at(-1).timestamp) > 7 * 60_000) {
       run.status = 'UNKNOWN';
     }

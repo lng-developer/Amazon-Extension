@@ -182,11 +182,11 @@ test('claims, runs, and completes an import command with the existing bearer tok
   assert.match(calls[3].url, /commands\/command-1\/complete$/);
 });
 
-test('Orders command emits a keyed lifecycle through completion', async () => {
+test('Orders command records that the report was queued after successful completion', async () => {
   const phases = [];
   const logger = {
     logTaskProcessing: async context => phases.push(['RUNNING', context.commandId]),
-    logTaskCompleted: async context => phases.push(['SUCCEEDED', context.commandId]),
+    logTaskCompleted: async (context, _result, message) => phases.push(['SUCCEEDED', context.commandId, message]),
     logTaskFailed: async () => assert.fail('must not fail'),
   };
   await pollExtensionCommand({
@@ -195,7 +195,7 @@ test('Orders command emits a keyed lifecycle through completion', async () => {
       ? { command: { id: 'order-1', type: 'IMPORT_NEW_ORDERS' }, leaseToken: 'lease' } : {} }) }),
     runImport: async (_, activity) => { assert.equal(activity.commandId, 'order-1'); return { rows: 1 }; },
   });
-  assert.deepEqual(phases, [['RUNNING', 'order-1'], ['SUCCEEDED', 'order-1']]);
+  assert.deepEqual(phases, [['RUNNING', 'order-1'], ['SUCCEEDED', 'order-1', 'Report queued']]);
 });
 
 test('completes a connection-test command without running an Amazon import', async () => {
