@@ -281,7 +281,11 @@ function parallelFixture(count, { blockFirst = false, hasAds = true, challenge =
       return Response.json({ data: { status: 'IN_PROGRESS' } });
     }
     if (target.endsWith('/result')) {
-      if (blockFirst && id === '1') await holdFirst;
+      if (blockFirst && id === '1') {
+        const unblock = setTimeout(releaseFirst, 500);
+        try { await holdFirst; }
+        finally { clearTimeout(unblock); }
+      }
       if (id === '3') releaseFirst();
       saved.push(id);
       return Response.json({ data: { status: 'SUCCEEDED' } });
