@@ -1,4 +1,3 @@
-import { fileURLToPath } from 'node:url';
 import assert from "node:assert/strict";
 import { execFileSync } from "node:child_process";
 import fs from "node:fs";
@@ -414,14 +413,13 @@ test('settlement automation checks LNG completion before downloading a discovere
   assert.match(background, /settlementImportDecision/);
 });
 
-test("legacy realtime, FBM, tracking, and legacy-token APIs are absent", () => {
+test("legacy realtime, FBM, and legacy-token APIs are absent", () => {
   const manifest = JSON.parse(read("manifest.json"));
   const background = read("background.js");
   const backendApi = read("backendApi.js");
   const config = read("config.js");
 
   assert.equal(background.includes("Socket.IO"), false);
-  assert.equal(background.includes("UPLOAD_TRACKING"), false);
   assert.equal(background.includes("IMPORT_FBM_ORDERS"), false);
   assert.equal(backendApi.includes("x-access-token"), false);
   assert.equal(config.includes("shipping-batch"), false);

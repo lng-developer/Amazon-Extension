@@ -41,10 +41,12 @@ export async function heartbeatExtension({ base, token, client, fetchImpl = fetc
   return request(fetchImpl, `${root}/agent/heartbeat`, token, 'POST', client);
 }
 
-export async function pollExtensionCommand({ base, token, client, runImport, runAds, runTransactions, runSettlements, runListingImages, runTracking, logger, fetchImpl = fetch }) {
+export async function pollExtensionCommand({ base, token, client, runImport, runAds, runTransactions, runSettlements, runListingImages, runTracking, resumeTracking, logger, fetchImpl = fetch }) {
   if (!base || !token || !client?.clientId || !client?.label) return null;
   const root = `${base.replace(/\/+$/, '')}${COMMAND_PATH}`;
   await request(fetchImpl, `${root}/agent/heartbeat`, token, 'POST', client);
+  const resumedTracking = await resumeTracking?.();
+  if (resumedTracking) return resumedTracking;
   const claim = await request(fetchImpl, `${root}/agent/claim`, token, 'POST', client);
   if (!claim?.command) return null;
 

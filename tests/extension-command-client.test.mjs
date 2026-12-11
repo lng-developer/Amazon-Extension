@@ -281,6 +281,21 @@ test('does not fail an already submitted tracking job when the terminal callback
   assert.ok(!calls.some(url => url.endsWith('/complete')));
 });
 
+test('resumes a parked tracking command during polling without claiming or uploading it again', async () => {
+  const requests = [];
+  const outcome = await pollExtensionCommand({
+    base: 'https://example.test', token: 'token', client: { clientId: 'rdc', label: 'RDC' },
+    fetchImpl: async url => {
+      requests.push(url.split('/').at(-1));
+      return { ok: true, json: async () => ({ data: {} }) };
+    },
+    resumeTracking: async () => ({ id: 'tracking-cmd', status: 'PARTIAL_FAILED' }),
+    runTracking: async () => assert.fail('A parked tracking feed must not upload again'),
+  });
+  assert.deepEqual(outcome, { id: 'tracking-cmd', status: 'PARTIAL_FAILED' });
+  assert.deepEqual(requests, ['heartbeat']);
+});
+
 test('reports the backend error detail when heartbeat fails', async () => {
   await assert.rejects(
     pollExtensionCommand({

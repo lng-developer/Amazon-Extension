@@ -99,7 +99,7 @@ export async function sendTrackingResult(url, options, fetchImpl = fetch) {
         if (!data?.status) throw new Error('Tracking terminal callback returned no status');
         return data;
       }
-      error = new Error(`Tracking terminal callback returned HTTP ${response.status}`);
+      error = Object.assign(new Error(`Tracking terminal callback returned HTTP ${response.status}`), { httpStatus: response.status });
       if (response.status < 500) break;
     } catch (cause) {
       error = cause;
@@ -108,5 +108,6 @@ export async function sendTrackingResult(url, options, fetchImpl = fetch) {
   }
   throw Object.assign(new Error(error?.message || 'Tracking terminal callback failed', { cause: error }), {
     trackingSubmitted: true,
+    httpStatus: error?.httpStatus,
   });
 }

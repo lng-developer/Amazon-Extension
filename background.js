@@ -20,8 +20,9 @@ import {
 import { classifyAmazonAdsReportLink, createGmailAdsDownloadFingerprint } from './gmailReportDownload.js';
 import { fetchTransactionsCsv as fetchAmazonTransactionsCsv, summarizeTransactionCsv } from './amazonTransaction.js';
 import { runListingImageBatch, cleanupListingImageTabs } from './amazonListingImage.js';
-import { sendTrackingResult, submitNativeTrackingFeed, validateTrackingPayload } from './amazonTrackingUpload.js';
-import { findFeedRow, findNewFeedRow, snapshotFeedHistory, terminalFeedResult } from './amazonFeedHistory.js';
+import { submitNativeTrackingFeed, validateTrackingPayload } from './amazonTrackingUpload.js';
+import { readTrackingFeedReport, snapshotFeedHistory } from './amazonFeedHistory.js';
+import { createTrackingWatch } from './amazonTrackingWatch.js';
 import {
   SETTLEMENT_IMPORT_COOLDOWN_MS,
   canStartSettlementImport,
@@ -1960,7 +1961,7 @@ async function runExportAdsSpendLocked({ dateFrom, dateTo, dryRun = false, previ
   }
 }
 
-async function getBaseShopAndIdentity() { const config = await getCfg(); const { clientId, clientLabel } = await ensureIdentity(); return { base: deriveApiUrls(config.ingestUrl).base, clientId, clientLabel }; }
+async function getBaseShopAndIdentity(config = null) { config ||= await getCfg(); const { clientId, clientLabel } = await ensureIdentity(); return { base: deriveApiUrls(config.ingestUrl).base, clientId, clientLabel }; }
 async function gmailAdsDownloadKey(url) {
   const bytes = new TextEncoder().encode(url);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
@@ -2063,316 +2064,109 @@ async function waitForSellerCentralFeedsUIRendered(tabId, timeoutMs = 30000) {
   throw new Error('Timed out waiting for Seller Central Feeds UI to render');
 }
 
+const TRACKING_FEEDS_URL = `${SC_BASE}/order-reports-and-feeds/feeds`;
+
 async function ensureSellerCentralFeedsTab() {
   const tabs = await chrome.tabs.query({ url: '*://sellercentral.amazon.com/order-reports-and-feeds/feeds*' });
-  if (tabs.length > 0 && tabs[0]?.id) {
+  if (tabs[0]?.id) {
     await chrome.tabs.update(tabs[0].id, { active: true }).catch(() => {});
     return { tabId: tabs[0].id, ownsTab: false };
   }
-  const tab = await chrome.tabs.create({ url: 'https://sellercentral.amazon.com/order-reports-and-feeds/feeds', active: true });
+  const tab = await chrome.tabs.create({ url: TRACKING_FEEDS_URL, active: true });
   return { tabId: tab.id, ownsTab: true };
 }
-async function runTrackingUpload({ command, leaseToken, onProgress }) {
-  const config = await getCfg(); const identity = await getBaseShopAndIdentity(); const root = `${identity.base.replace(/\/+$/, '')}/api/integration/extension-commands`;
-  const headers = { Authorization: `Bearer ${config.ingestToken}`, 'Content-Type': 'application/json' };
-  const body = { clientId: identity.clientId, label: identity.clientLabel, leaseToken };
-  const payloadResponse = await fetch(`${root}/agent/commands/${command.id}/tracking-payload`, { method: 'POST', headers, body: JSON.stringify(body) });
-  const payload = (await payloadResponse.json()).data; if (!payloadResponse.ok) throw new Error('Tracking payload lease rejected');
-  const watchKey = `trackingWatch:${payload.submissionId}`;
-  const existingWatch = (await chrome.storage.local.get(watchKey))[watchKey];
-  if (existingWatch) {
-    return reconcileTrackingWatch({
-      command,
-      leaseToken,
-      payload,
-      watch: existingWatch,
-      root,
-      headers,
-      body,
-      onProgress,
-    });
-  }
-  await validateTrackingPayload(payload); await onProgress({ stage: 'READY_TO_SUBMIT' });
 
-  await extensionLogger?.logTaskStarted?.(
-    { taskType: command.type, commandId: command.id, activityStatus: 'RUNNING' },
-    `Starting tracking upload (${payload.rowCount || 1} orders)`
-  );
+const trackingWatch = createTrackingWatch({
+  storage: chrome.storage.local,
+  async readReport(watch) {
+    const tab = await chrome.tabs.create({ url: TRACKING_FEEDS_URL, active: false });
+    try {
+      await waitForSellerCentralFeedsUIRendered(tab.id);
+      let result;
+      for (let attempt = 0; attempt < 4; attempt++) {
+        if (attempt) await new Promise(resolve => setTimeout(resolve, 1500));
+        result = await readTrackingFeedReport(tab.id, watch);
+        if (result?.terminal) break;
+      }
+      return result;
+    } finally {
+      await chrome.tabs.remove(tab.id).catch(() => {});
+    }
+  },
+});
+
+async function runTrackingUpload({ command, leaseToken, onProgress, connection }) {
+  const root = `${connection.base.replace(/\/+$/, '')}/api/integration/extension-commands`;
+  const headers = { Authorization: `Bearer ${connection.token}`, 'Content-Type': 'application/json' };
+  const body = { clientId: connection.clientId, label: connection.label, leaseToken };
+  const response = await fetch(`${root}/agent/commands/${command.id}/tracking-payload`, {
+    method: 'POST', headers, body: JSON.stringify(body), signal: AbortSignal.timeout(10000),
+  });
+  if (!response.ok) throw new Error('Tracking payload lease rejected');
+  const { data: payload } = await response.json();
+  await validateTrackingPayload(payload);
+  if (!payload.filename) throw new Error('Tracking payload filename is missing');
+  await onProgress({ stage: 'READY_TO_SUBMIT' });
+
+  const context = { taskType: command.type, commandId: command.id };
+  await extensionLogger?.logTaskStarted?.({ ...context, activityStatus: 'RUNNING' },
+    `Starting tracking upload (${payload.rowCount || 1} orders)`);
 
   const { tabId, ownsTab } = await ensureSellerCentralFeedsTab();
+  let uploadAttempted = false;
+  let uploadHandoff;
   try {
     await waitForSellerCentralFeedsUIRendered(tabId);
-    const historyBeforeBatchIds = await snapshotFeedHistory(tabId);
-    const uploadResult = await submitNativeTrackingFeed({ tsv: payload.tsv, filename: payload.filename, tabId });
-
-    // Mark submitted on backend immediately
-    await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/submitted`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    }).catch(() => {});
-
-    // Give Amazon 3.5s to accept the POST body, then reload tab to exit the blank POST state
-    await new Promise((r) => setTimeout(r, 3500));
-    await chrome.tabs.reload(tabId).catch(() => {});
-    await waitForSellerCentralFeedsUIRendered(tabId).catch(() => {});
-
-    // Poll for Amazon feed history row with Batch ID and Processing Report
-    let amazonBatchId = null;
-    let terminal = null;
-    let reportText = null;
-
-    for (let attempt = 0; attempt < 25; attempt++) {
-      if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 8000));
-        try {
-          if (attempt % 4 === 0) {
-            await chrome.tabs.reload(tabId).catch(() => {});
-            await waitForSellerCentralFeedsUIRendered(tabId).catch(() => {});
-          } else {
-            await chrome.scripting.executeScript({
-              target: { tabId },
-              world: 'MAIN',
-              func: () => {
-                const refreshBtn = [...document.querySelectorAll('button, a, input, span')].find((el) => {
-                  const text = (el.innerText || el.value || '').trim().toLowerCase();
-                  return text === 'refresh' || el.id === 'refreshHistory' || el.name === 'refresh';
-                });
-                if (refreshBtn) refreshBtn.click();
-              },
-            }).catch(() => {});
-            await new Promise((r) => setTimeout(r, 1500));
-          }
-        } catch {}
-        await onProgress({ stage: 'WAITING_AMAZON', batchId: amazonBatchId }).catch(() => {});
-      } else {
-        await new Promise((r) => setTimeout(r, 2000));
-      }
-
-      try {
-        const [rows] = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: 'MAIN',
-          func: () => [...document.querySelectorAll('tr')].map((row) => {
-            const text = row.innerText || '';
-            const links = [...row.querySelectorAll('a')];
-            const reportLink = links.find((a) => {
-              const t = (a.innerText || '').toLowerCase();
-              const h = (a.href || '').toLowerCase();
-              return t.includes('processing report') || t.includes('report') || h.includes('report') || h.includes('download');
-            });
-            const reportHref = reportLink?.href || null;
-            return { text, reportHref };
-          }),
-        });
-
-        const row = findFeedRow(rows?.result || [], { amazonBatchId, beforeBatchIds: historyBeforeBatchIds });
-        if (row) {
-          const rowText = typeof row === 'object' ? row.text : String(row);
-          if (!amazonBatchId) {
-            amazonBatchId = (rowText.match(/\b\d{6,}\b/) || [])[0];
-            if (amazonBatchId) {
-              await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/batch`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ ...body, amazonBatchId }),
-              }).catch(() => {});
-
-              await extensionLogger?.logInfo?.(
-                `Tracking feed submitted to Amazon (Batch ID: ${amazonBatchId})`,
-                {
-                  taskType: command.type,
-                  commandId: command.id,
-                  submissionId: payload.submissionId,
-                  amazonBatchId,
-                  rowCount: payload.rowCount,
-                  button: uploadResult?.buttonText || 'Upload now',
-                  files: uploadResult?.filesCount || 1,
-                }
-              );
-            }
-          }
-
-          if (row.reportHref) {
-            try {
-              const [rep] = await chrome.scripting.executeScript({
-                target: { tabId },
-                world: 'MAIN',
-                args: [row.reportHref],
-                func: async (href) => {
-                  try {
-                    const res = await fetch(href);
-                    if (res.ok) return await res.text();
-                  } catch (_) {}
-                  return null;
-                },
-              });
-              if (rep?.result) reportText = rep.result;
-            } catch (_) {}
-          }
-
-          terminal = terminalFeedResult(row, reportText);
-          if (terminal) break;
-        }
-      } catch {}
-    }
-
-    if (terminal) {
-      const result = await saveTrackingResult({
-        command, root, headers, body, submissionId: payload.submissionId, terminal, amazonBatchId,
-      });
-      if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-      return result;
-    }
-
-    // Only if still not terminal after ~3.5 minutes, transition to WAITING_AMAZON and park
-    await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/waiting`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify(body),
-    }).catch(() => {});
-
-    await chrome.storage.local.set({ [watchKey]: { submissionId: payload.submissionId, historyBeforeBatchIds, amazonBatchId, checksum: payload.checksum } });
-    await extensionLogger?.logInfo?.(
-      `Tracking feed still processing on Amazon (Batch ID: ${amazonBatchId || 'Pending'}). Tab closed, will reconcile.`,
-      { taskType: command.type, commandId: command.id, amazonBatchId }
-    );
-    if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
+    const beforeBatchIds = await snapshotFeedHistory(tabId);
+    await trackingWatch.prepare(connection, {
+      commandId: command.id, submissionId: payload.submissionId, leaseToken,
+      beforeBatchIds, filename: payload.filename, uploadStartedAt: Date.now(),
+    });
+    uploadAttempted = true;
+    const upload = await submitNativeTrackingFeed({ tsv: payload.tsv, filename: payload.filename, tabId });
+    if (!upload?.acknowledged) throw new Error('Seller Central did not acknowledge the tracking upload');
+    if (ownsTab) uploadHandoff = new Promise(resolve => setTimeout(resolve, 3500));
+    await trackingWatch.start(connection);
+    await extensionLogger?.logInfo?.('Tracking upload is waiting for Amazon processing results.', {
+      ...context, submissionId: payload.submissionId, activityStatus: 'WAITING_AMAZON',
+    });
     return { deferred: true, submissionId: payload.submissionId };
   } catch (error) {
-    if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-    throw error;
+    if (!uploadAttempted) throw error;
+    throw Object.assign(error, { trackingSubmitted: true });
+  } finally {
+    if (ownsTab) {
+      // Give Seller Central time to receive the upload before closing the tab.
+      await uploadHandoff;
+      await chrome.tabs.remove(tabId).catch(() => {});
+    }
   }
 }
-async function saveTrackingResult({ command, root, headers, body, submissionId, terminal, amazonBatchId }) {
-  const data = await sendTrackingResult(`${root}/agent/commands/${command.id}/tracking-submissions/${submissionId}/terminal`, {
-    method: 'POST',
-    headers,
-    body: JSON.stringify({ ...body, ...terminal }),
-  });
-  await chrome.storage.local.remove(`trackingWatch:${submissionId}`).catch(() => {});
 
-  const context = { taskType: command.type, commandId: command.id, backendConfirmed: true };
-  if (data.status === 'FAILED') {
+async function resumeTrackingUpload(connection) {
+  let result;
+  try {
+    result = await trackingWatch.resume(connection);
+  } catch {
+    await extensionLogger?.logInfo?.('Could not check Amazon tracking results. The extension will retry.');
+    return null;
+  }
+  if (!result) return null;
+
+  const { id, status, data, amazonBatchId } = result;
+  const context = { taskType: 'UPLOAD_TRACKING', commandId: id, backendConfirmed: true };
+  if (status === 'FAILED') {
     await extensionLogger?.logTaskFailed?.(context, new Error(data.errorMessage || 'Amazon rejected tracking feed'));
-  } else if (data.status === 'PARTIAL_FAILED') {
+  } else if (status === 'PARTIAL_FAILED') {
     await extensionLogger?.logInfo?.(
       `Tracking upload partially failed: ${data.result.importedCount} accepted, ${data.result.failedCount} failed`,
-      { ...context, activityStatus: data.status },
+      { ...context, activityStatus: status },
     );
   } else {
-    const message = data.result.importedCount > 0
-      ? `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`
-      : 'Tracking upload finished. Amazon reported no row outcomes.';
-    await extensionLogger?.logTaskCompleted?.(context, data.result, message);
+    await extensionLogger?.logTaskCompleted?.(context, data.result,
+      `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`);
   }
-  return { terminalStatus: data.status };
-}
-
-async function reconcileTrackingWatch({ command, leaseToken, payload, watch, root, headers, body, onProgress }) {
-  const { tabId, ownsTab } = await ensureSellerCentralFeedsTab();
-  try {
-    await waitForSellerCentralFeedsUIRendered(tabId);
-    let amazonBatchId = watch.amazonBatchId;
-    let terminal = null;
-    let reportText = null;
-
-    for (let attempt = 0; attempt < 18; attempt++) {
-      if (attempt > 0) {
-        await new Promise((r) => setTimeout(r, 8000));
-        try {
-          if (attempt % 3 === 0) {
-            await chrome.tabs.reload(tabId).catch(() => {});
-            await waitForSellerCentralFeedsUIRendered(tabId).catch(() => {});
-          } else {
-            await chrome.scripting.executeScript({
-              target: { tabId },
-              world: 'MAIN',
-              func: () => {
-                const refreshBtn = [...document.querySelectorAll('button, a, input, span')].find((el) => {
-                  const text = (el.innerText || el.value || '').trim().toLowerCase();
-                  return text === 'refresh' || el.id === 'refreshHistory' || el.name === 'refresh';
-                });
-                if (refreshBtn) refreshBtn.click();
-              },
-            }).catch(() => {});
-            await new Promise((r) => setTimeout(r, 1500));
-          }
-        } catch {}
-        await onProgress?.({ stage: 'WAITING_AMAZON', batchId: amazonBatchId }).catch(() => {});
-      } else {
-        await new Promise((r) => setTimeout(r, 1500));
-      }
-
-      try {
-        const [rows] = await chrome.scripting.executeScript({
-          target: { tabId },
-          world: 'MAIN',
-          func: () => [...document.querySelectorAll('tr')].map((row) => {
-            const text = row.innerText || '';
-            const links = [...row.querySelectorAll('a')];
-            const reportLink = links.find((a) => {
-              const t = (a.innerText || '').toLowerCase();
-              const h = (a.href || '').toLowerCase();
-              return t.includes('processing report') || t.includes('report') || h.includes('report') || h.includes('download');
-            });
-            const reportHref = reportLink?.href || null;
-            return { text, reportHref };
-          }),
-        });
-
-        const row = findFeedRow(rows?.result || [], { amazonBatchId, beforeBatchIds: watch.historyBeforeBatchIds });
-        if (row) {
-          const rowText = typeof row === 'object' ? row.text : String(row);
-          if (!amazonBatchId) {
-            amazonBatchId = (rowText.match(/\b\d{6,}\b/) || [])[0];
-            if (amazonBatchId && !watch.amazonBatchId) {
-              await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/batch`, {
-                method: 'POST',
-                headers,
-                body: JSON.stringify({ ...body, amazonBatchId }),
-              }).catch(() => {});
-            }
-          }
-
-          if (row.reportHref) {
-            try {
-              const [rep] = await chrome.scripting.executeScript({
-                target: { tabId },
-                world: 'MAIN',
-                args: [row.reportHref],
-                func: async (href) => {
-                  try {
-                    const res = await fetch(href);
-                    if (res.ok) return await res.text();
-                  } catch (_) {}
-                  return null;
-                },
-              });
-              if (rep?.result) reportText = rep.result;
-            } catch (_) {}
-          }
-
-          terminal = terminalFeedResult(row, reportText);
-          if (terminal) break;
-        }
-      } catch {}
-    }
-
-    if (!terminal) {
-      if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-      return { deferred: true, submissionId: payload.submissionId };
-    }
-
-    const result = await saveTrackingResult({
-      command, root, headers, body, submissionId: payload.submissionId, terminal, amazonBatchId,
-    });
-    if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-    return result;
-  } catch (error) {
-    if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-    throw error;
-  }
+  return { id, status };
 }
 let imageTabRecovery;
 async function pollExtensionCommands(config = null) {
@@ -2380,15 +2174,19 @@ async function pollExtensionCommands(config = null) {
   imageTabRecovery ||= cleanupListingImageTabs({ logger: extensionLogger }).catch(error => { imageTabRecovery = null; throw error; });
   await imageTabRecovery;
   config ||= await getCfg();
-  const identity = await getBaseShopAndIdentity();
+  const identity = await getBaseShopAndIdentity(config);
   const client = { clientId: identity.clientId, label: identity.clientLabel, version: chrome.runtime.getManifest().version, apiBaseUrl: identity.base, listingImageSync: true };
-  return pollExtensionCommand({ base: identity.base, token: config.ingestToken, client, logger: extensionLogger,
+  const connection = { base: identity.base, token: config.ingestToken, clientId: client.clientId, label: client.label };
+  return pollExtensionCommand({ base: connection.base, token: connection.token, client, logger: extensionLogger,
     runImport: (numDays) => runFullFlowAndEmitLogs(numDays),
     runAds: ({ dateFrom, dateTo }) => runExportAdsSpend({ dateFrom, dateTo }),
     runTransactions: runImportTransactions,
     runSettlements: options => options.dateFrom && options.dateTo ? runSettlementRange(options) : runScheduledSettlementImport(options),
     runListingImages: options => runListingImageBatch({ ...options, base: identity.base, token: config.ingestToken, client, logger: extensionLogger }),
-    ...(typeof runTrackingUpload === 'function' ? { runTracking: runTrackingUpload } : {}),
+    ...(typeof runTrackingUpload === 'function' ? {
+      runTracking: options => runTrackingUpload({ ...options, connection }),
+      resumeTracking: () => resumeTrackingUpload(connection),
+    } : {}),
   });
 }
 async function getActivityCommands() {
