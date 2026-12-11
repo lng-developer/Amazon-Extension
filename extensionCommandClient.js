@@ -100,13 +100,23 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
       return { id: command.id, status: outcome.terminalStatus };
     }
     const result = outcome?.data || outcome?.result || outcome;
+    const isOrderImport = command.type === 'IMPORT_NEW_ORDERS';
+    const ingest = result?.ingest;
+    const orderReportQueued = isOrderImport && ingest?.success === true
+      && ingest.data?.status === 'PENDING' && Boolean(ingest.data.jobId);
+    if (orderReportQueued) {
+      await Promise.resolve(activityLogger?.logInfo?.(
+        ORDER_REPORT_QUEUED_MESSAGE, { ...activity, orderReportQueued: true },
+      )).catch(() => {});
+    }
+
     const importJobId = result?.id || result?.importBatchId || result?.jobId || result?.data?.jobId || result?.ingest?.data?.jobId || batchId;
     const importedCount = Number(result?.importedCount ?? result?.processedRows ?? result?.rows ?? 0);
     const failedCount = Number(result?.failedCount ?? result?.errorCount ?? 0);
     await request(fetchImpl, `${root}/agent/commands/${command.id}/complete`, token, 'POST', {
       ...lease, success: true, importJobId, importedCount, failedCount,
     });
-    const completionMessage = command.type === 'IMPORT_NEW_ORDERS' ? ORDER_REPORT_QUEUED_MESSAGE : 'Command task completed';
+    const completionMessage = isOrderImport && !orderReportQueued ? ORDER_REPORT_QUEUED_MESSAGE : 'Command task completed';
     await activityLogger?.logTaskCompleted({ ...activity, backendConfirmed: true }, result, completionMessage);
     return { id: command.id, status: 'SUCCEEDED' };
   } catch (error) {
