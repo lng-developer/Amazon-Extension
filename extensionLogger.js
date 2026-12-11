@@ -29,6 +29,7 @@ const ACTIVITY_TYPES = {
   IMPORT_TRANSACTIONS: 'Transactions',
   UPLOAD_TRACKING: 'Upload Tracking',
 };
+const terminalStatuses = ['SUCCEEDED', 'PARTIAL_FAILED', 'FAILED'];
 
 function activityType(event) {
   const taskType = event?.context?.taskType;
@@ -73,11 +74,14 @@ export function buildActivityRuns(events = [], { now = Date.now(), commands = []
     if (context.dateFrom) run.dateFrom = context.dateFrom;
     if (context.dateTo) run.dateTo = context.dateTo;
     run.events.push(event);
-    if (context.backendConfirmed && ['SUCCEEDED', 'FAILED'].includes(context.activityStatus)) run.confirmedStatus = context.activityStatus;
+    if (context.backendConfirmed && terminalStatuses.includes(context.activityStatus)) run.confirmedStatus = context.activityStatus;
     if (context.activityStatus === 'FAILED' || event.level === 'error') {
       run.status = 'FAILED';
       const error = event?.context?.errorMessage || event.message;
       if (!run.error || !/^\[ADS-LOCK\] Released error [^:]+$/.test(error)) run.error = error;
+    } else if (context.activityStatus === 'PARTIAL_FAILED') {
+      run.status = 'PARTIAL_FAILED';
+      run.error = event.message;
     } else if (context.activityStatus === 'SUCCEEDED' || /task completed|upload completed|hoàn thành/i.test(event.message || '')) {
       run.status = 'SUCCEEDED';
       run.error = null;
@@ -91,11 +95,11 @@ export function buildActivityRuns(events = [], { now = Date.now(), commands = []
       ? Math.floor((Date.parse(`${run.dateTo}T00:00:00Z`) - Date.parse(`${run.dateFrom}T00:00:00Z`)) / 86400000) + 1
       : null;
     const command = byId.get(run.commandId);
-    if (run.confirmedStatus && !['SUCCEEDED', 'FAILED'].includes(command?.status)) {
+    if (run.confirmedStatus && !terminalStatuses.includes(command?.status)) {
       run.status = run.confirmedStatus;
       if (run.status === 'SUCCEEDED') run.error = null;
     } else if (command) {
-      run.status = ['SUCCEEDED', 'FAILED', 'QUEUED', 'CLAIMED', 'RUNNING', 'WAITING_AMAZON'].includes(command.status) ? command.status : 'UNKNOWN';
+      run.status = [...terminalStatuses, 'QUEUED', 'CLAIMED', 'RUNNING', 'WAITING_AMAZON'].includes(command.status) ? command.status : 'UNKNOWN';
       if (['RUNNING', 'CLAIMED'].includes(run.status) && !(Date.parse(command.leaseExpiresAt) > now)) run.status = 'UNKNOWN';
       run.error = command.errorMessage || null;
     } else if (run.status === 'RUNNING' && now - Date.parse(run.events.at(-1).timestamp) > 7 * 60_000) {

@@ -247,6 +247,55 @@ test('defers an acknowledged tracking upload without completing its command', as
   assert.ok(!calls.some(({ url }) => url.endsWith('/complete')));
 });
 
+test('keeps Amazon batch IDs out of lease renewals and accepts the saved partial result', async () => {
+  const calls = [];
+  const result = await pollExtensionCommand({
+    base: 'https://example.test', token: 'test', client: { clientId: 'rdc', label: 'RDC' },
+    fetchImpl: async (url, options) => {
+      calls.push({ url, body: JSON.parse(options.body) });
+      return { ok: true, json: async () => ({ data: url.endsWith('/claim')
+        ? { command: { id: 'tracking-1', type: 'UPLOAD_TRACKING' }, leaseToken: 'lease' } : {} }) };
+    },
+    runTracking: async ({ onProgress }) => {
+      await onProgress({ stage: 'WAITING_AMAZON', batchId: '56429020797' });
+      return { terminalStatus: 'PARTIAL_FAILED' };
+    },
+  });
+  assert.deepEqual(result, { id: 'tracking-1', status: 'PARTIAL_FAILED' });
+  assert.ok(calls.some(({ url, body }) => url.endsWith('/renew') && !('importJobId' in body)));
+  assert.ok(!calls.some(({ url }) => url.endsWith('/complete')));
+});
+
+test('does not fail an already submitted tracking job when the terminal callback is unavailable', async () => {
+  const calls = [];
+  const error = Object.assign(new Error('Tracking terminal callback unavailable'), { trackingSubmitted: true });
+  await assert.rejects(pollExtensionCommand({
+    base: 'https://example.test', token: 'test', client: { clientId: 'rdc', label: 'RDC' },
+    fetchImpl: async url => {
+      calls.push(url);
+      return { ok: true, json: async () => ({ data: url.endsWith('/claim')
+        ? { command: { id: 'tracking-1', type: 'UPLOAD_TRACKING' }, leaseToken: 'lease' } : {} }) };
+    },
+    runTracking: async () => { throw error; },
+  }), error);
+  assert.ok(!calls.some(url => url.endsWith('/complete')));
+});
+
+test('resumes a parked tracking command during polling without claiming or uploading it again', async () => {
+  const requests = [];
+  const outcome = await pollExtensionCommand({
+    base: 'https://example.test', token: 'token', client: { clientId: 'rdc', label: 'RDC' },
+    fetchImpl: async url => {
+      requests.push(url.split('/').at(-1));
+      return { ok: true, json: async () => ({ data: {} }) };
+    },
+    resumeTracking: async () => ({ id: 'tracking-cmd', status: 'PARTIAL_FAILED' }),
+    runTracking: async () => assert.fail('A parked tracking feed must not upload again'),
+  });
+  assert.deepEqual(outcome, { id: 'tracking-cmd', status: 'PARTIAL_FAILED' });
+  assert.deepEqual(requests, ['heartbeat']);
+});
+
 test('reports the backend error detail when heartbeat fails', async () => {
   await assert.rejects(
     pollExtensionCommand({
