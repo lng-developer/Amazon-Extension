@@ -2261,7 +2261,10 @@ async function saveTrackingResult({ command, root, headers, body, submissionId, 
       { ...context, activityStatus: data.status },
     );
   } else {
-    await extensionLogger?.logTaskCompleted?.(context, data.result, `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`);
+    const message = data.result.importedCount > 0
+      ? `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`
+      : 'Tracking upload finished. Amazon reported no row outcomes.';
+    await extensionLogger?.logTaskCompleted?.(context, data.result, message);
   }
   return { terminalStatus: data.status };
 }
