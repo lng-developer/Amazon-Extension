@@ -3,7 +3,7 @@ import { DEFAULT_ENVIRONMENTS, deriveApiUrls, resolveDevelopmentApiUrl } from ".
 import { heartbeatExtension, listAgentCommands, pollExtensionCommand, queueAdsSpendCommand, queueOrderImportCommand } from "./extensionCommandClient.js";
 import { getJson, postFileTo, postOrderImport } from "./backendApi.js";
 import { createExtensionLogger } from "./extensionLogger.js";
-import { ORDER_IMPORT_PROGRESS_KEY, createOrderImportProgress } from './orderImportProgress.js';
+import { ORDER_IMPORT_PROGRESS_KEY, ORDER_REPORT_QUEUED_MESSAGE, createOrderImportProgress } from './orderImportProgress.js';
 import { createExtensionIdentity } from './extensionIdentity.js';
 import { parseTSV } from './orderReportParser.js';
 import { ADS_PREVIEW_KEY, ADS_PREVIEW_MAX_ROWS } from './adsPreview.js';
@@ -773,7 +773,7 @@ async function runImportNewOrders(referenceOverride, numDays) {
     );
     throw wrapped;
   }
-  await setOrderImportProgress('COMPLETED', 'Order import completed', { referenceId, rows });
+  await setOrderImportProgress('COMPLETED', ORDER_REPORT_QUEUED_MESSAGE, { referenceId, rows });
   return { ok: true, rows, documentId, referenceId, ingest };
 }
 

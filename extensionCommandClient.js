@@ -1,3 +1,5 @@
+import { ORDER_REPORT_QUEUED_MESSAGE } from './orderImportProgress.js';
+
 const COMMAND_PATH = '/api/integration/extension-commands';
 
 async function request(fetchImpl, url, token, method, body) {
@@ -104,7 +106,8 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
     await request(fetchImpl, `${root}/agent/commands/${command.id}/complete`, token, 'POST', {
       ...lease, success: true, importJobId, importedCount, failedCount,
     });
-    await activityLogger?.logTaskCompleted({ ...activity, backendConfirmed: true }, result, 'Command task completed');
+    const completionMessage = command.type === 'IMPORT_NEW_ORDERS' ? ORDER_REPORT_QUEUED_MESSAGE : 'Command task completed';
+    await activityLogger?.logTaskCompleted({ ...activity, backendConfirmed: true }, result, completionMessage);
     return { id: command.id, status: 'SUCCEEDED' };
   } catch (error) {
     let backendConfirmed = false;

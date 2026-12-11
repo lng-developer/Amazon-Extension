@@ -1,6 +1,6 @@
 import { DEFAULT_ENVIRONMENTS, normalizeBaseUrl, resolveDevelopmentApiUrl } from './config.js';
 import { buildActivityRuns, createExtensionLogger, formatVietnamTime } from './extensionLogger.js';
-import { ORDER_IMPORT_PROGRESS_KEY } from './orderImportProgress.js';
+import { ORDER_IMPORT_PROGRESS_KEY, ORDER_REPORT_QUEUED_MESSAGE } from './orderImportProgress.js';
 import { ADS_PREVIEW_KEY, mountAdsPreview } from './adsPreview.js';
 
 const $ = (selector) => document.querySelector(selector);
@@ -36,9 +36,10 @@ async function renderOrderImportProgress() {
   const stored = await chrome.storage.local.get(ORDER_IMPORT_PROGRESS_KEY);
   const progress = stored[ORDER_IMPORT_PROGRESS_KEY];
   const status = $('#orderProgress');
+  const message = progress?.state === 'COMPLETED' ? ORDER_REPORT_QUEUED_MESSAGE : progress?.message;
   status.dataset.state = progress?.state || 'IDLE';
   status.textContent = progress
-    ? `${progress.message}${progress.attempt ? ` · check ${progress.attempt}/${progress.maxAttempts}` : ''}${Number.isFinite(progress.rows) ? ` · ${progress.rows} rows` : ''}${progress.error ? ` · ${progress.error}` : ''}`
+    ? `${message}${progress.attempt ? ` · check ${progress.attempt}/${progress.maxAttempts}` : ''}${Number.isFinite(progress.rows) ? ` · ${progress.rows} rows` : ''}${progress.error ? ` · ${progress.error}` : ''}`
     : 'No import in progress.';
 }
 function relativeTime(target) { const seconds = Math.max(0, Math.ceil((target - Date.now()) / 1000)); return seconds ? `in ${seconds}s` : 'now'; }
@@ -72,9 +73,11 @@ async function renderLogs() {
     title.textContent = run.label;
     const status = document.createElement('span');
     status.className = 'activity-status';
-    status.textContent = ({
-      UNKNOWN: 'Không xác định', WAITING_AMAZON: 'Đang chờ Amazon', PARTIAL_FAILED: 'Thất bại một phần',
-    })[run.status] || run.status;
+    status.textContent = run.type === 'IMPORT_NEW_ORDERS' && run.status === 'SUCCEEDED'
+      ? ORDER_REPORT_QUEUED_MESSAGE
+      : ({
+        UNKNOWN: 'Không xác định', WAITING_AMAZON: 'Đang chờ Amazon', PARTIAL_FAILED: 'Thất bại một phần',
+      })[run.status] || run.status;
     header.append(title, status);
     const meta = document.createElement('p');
     const batchId = run.events[0]?.context?.batchId;
