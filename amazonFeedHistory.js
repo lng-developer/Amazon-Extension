@@ -29,7 +29,7 @@ export function terminalFeedResult(row = '', reportText = null) {
   const report = String(reportText || '');
 
   // Parse counts from report text or row text
-  let importedCount = 1;
+  let importedCount = 0;
   let failedCount = 0;
 
   const activatedMatch = text.match(/records that were activated:\s*(\d+)/i) || report.match(/records successful\s*(\d+)/i);
@@ -41,7 +41,7 @@ export function terminalFeedResult(row = '', reportText = null) {
   const diagnostics = [];
   if (report) {
     diagnostics.push(report.slice(0, 2000));
-  } else if (failedCount > 0) {
+  } else if (activatedMatch || errorMatch) {
     diagnostics.push(text.slice(0, 500));
   }
 

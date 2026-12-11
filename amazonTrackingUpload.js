@@ -89,3 +89,24 @@ export async function submitNativeTrackingFeed({ tsv, filename, tabId }) {
   });
   return result?.result || { acknowledged: false };
 }
+export async function sendTrackingResult(url, options, fetchImpl = fetch) {
+  let error;
+  for (let attempt = 0; attempt < 3; attempt += 1) {
+    try {
+      const response = await fetchImpl(url, { ...options, signal: AbortSignal.timeout(10000) });
+      if (response.ok) {
+        const { data } = await response.json();
+        if (!data?.status) throw new Error('Tracking terminal callback returned no status');
+        return data;
+      }
+      error = new Error(`Tracking terminal callback returned HTTP ${response.status}`);
+      if (response.status < 500) break;
+    } catch (cause) {
+      error = cause;
+    }
+    if (attempt < 2) await new Promise(resolve => setTimeout(resolve, (attempt + 1) * 500));
+  }
+  throw Object.assign(new Error(error?.message || 'Tracking terminal callback failed', { cause: error }), {
+    trackingSubmitted: true,
+  });
+}

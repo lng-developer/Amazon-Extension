@@ -52,6 +52,7 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
   const lease = { ...client, leaseToken: claim.leaseToken };
   await request(fetchImpl, `${root}/agent/commands/${command.id}/start`, token, 'POST', lease);
   const activity = { commandId: command.id, taskType: command.type };
+  const isTracking = command.type === 'UPLOAD_TRACKING';
   const activityLogger = ['IMPORT_NEW_ORDERS', 'IMPORT_TRANSACTIONS', 'IMPORT_SETTLEMENTS', 'SYNC_LISTING_IMAGES', 'UPLOAD_TRACKING'].includes(command.type) ? logger : null;
   await activityLogger?.logTaskProcessing(activity, 'Command task started');
   let batchId = null;
@@ -62,14 +63,14 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
     if (currentBatchId) batchId = currentBatchId;
     if (!batchChanged && stage === lastStage && Date.now() - lastRenewedAt < 60000) return;
     await request(fetchImpl, `${root}/agent/commands/${command.id}/renew`, token, 'POST', {
-      ...lease, ...(batchId ? { importJobId: batchId } : {}),
+      ...lease, ...(!isTracking && batchId ? { importJobId: batchId } : {}),
     });
     lastRenewedAt = Date.now();
     lastStage = stage;
   };
   const renewTimer = setInterval(() => {
     request(fetchImpl, `${root}/agent/commands/${command.id}/renew`, token, 'POST', {
-      ...lease, ...(batchId ? { importJobId: batchId } : {}),
+      ...lease, ...(!isTracking && batchId ? { importJobId: batchId } : {}),
     }).catch(() => {});
   }, 45000);
 
@@ -77,7 +78,7 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
     if (!['IMPORT_NEW_ORDERS', 'IMPORT_ADS_SPEND', 'IMPORT_TRANSACTIONS', 'IMPORT_SETTLEMENTS', 'SYNC_LISTING_IMAGES', 'UPLOAD_TRACKING', 'TEST_CONNECTION'].includes(command.type)) {
       throw new Error(`Unsupported command: ${command.type}`);
     }
-    const outcome = command.type === 'UPLOAD_TRACKING'
+    const outcome = isTracking
       ? await runTracking({ command, leaseToken: claim.leaseToken, onProgress, activity })
       : command.type === 'SYNC_LISTING_IMAGES'
       ? await runListingImages({ command, leaseToken: claim.leaseToken, onProgress, activity })
@@ -91,6 +92,9 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
             ? await runSettlements({ dateFrom: command.dateFrom, dateTo: command.dateTo, onProgress, activity })
         : null;
     if (outcome?.deferred) return { id: command.id, status: 'WAITING_AMAZON' };
+    if (isTracking && outcome?.terminalStatus) {
+      return { id: command.id, status: outcome.terminalStatus };
+    }
     const result = outcome?.data || outcome?.result || outcome;
     const importJobId = result?.id || result?.importBatchId || result?.jobId || result?.data?.jobId || result?.ingest?.data?.jobId || batchId;
     const importedCount = Number(result?.importedCount ?? result?.processedRows ?? result?.rows ?? 0);
@@ -102,9 +106,11 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
     return { id: command.id, status: 'SUCCEEDED' };
   } catch (error) {
     let backendConfirmed = false;
-    await request(fetchImpl, `${root}/agent/commands/${command.id}/complete`, token, 'POST', {
-      ...lease, success: false, importJobId: error?.batchId || batchId, importedCount: error?.importedCount || 0, failedCount: 1, errorMessage: (error?.message || 'Extension task failed').slice(0, 1000),
-    }).then(() => { backendConfirmed = true; }).catch(() => undefined); // A rejected completion must not hide the original failure.
+    if (!isTracking || !error?.trackingSubmitted) {
+      await request(fetchImpl, `${root}/agent/commands/${command.id}/complete`, token, 'POST', {
+        ...lease, success: false, importJobId: isTracking ? null : error?.batchId || batchId, importedCount: error?.importedCount || 0, failedCount: 1, errorMessage: (error?.message || 'Extension task failed').slice(0, 1000),
+      }).then(() => { backendConfirmed = true; }).catch(() => undefined);
+    }
     await activityLogger?.logTaskFailed({ ...activity, backendConfirmed }, error, 'Command task failed');
     throw error;
   } finally {

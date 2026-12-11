@@ -20,7 +20,7 @@ import {
 import { classifyAmazonAdsReportLink, createGmailAdsDownloadFingerprint } from './gmailReportDownload.js';
 import { fetchTransactionsCsv as fetchAmazonTransactionsCsv, summarizeTransactionCsv } from './amazonTransaction.js';
 import { runListingImageBatch, cleanupListingImageTabs } from './amazonListingImage.js';
-import { submitNativeTrackingFeed, validateTrackingPayload } from './amazonTrackingUpload.js';
+import { sendTrackingResult, submitNativeTrackingFeed, validateTrackingPayload } from './amazonTrackingUpload.js';
 import { findFeedRow, findNewFeedRow, snapshotFeedHistory, terminalFeedResult } from './amazonFeedHistory.js';
 import {
   SETTLEMENT_IMPORT_COOLDOWN_MS,
@@ -2218,32 +2218,11 @@ async function runTrackingUpload({ command, leaseToken, onProgress }) {
     }
 
     if (terminal) {
-      const response = await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/terminal`, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ ...body, ...terminal }),
+      const result = await saveTrackingResult({
+        command, root, headers, body, submissionId: payload.submissionId, terminal, amazonBatchId,
       });
-      if (!response.ok) throw new Error('Tracking terminal state was rejected');
-
-      await chrome.storage.local.remove(watchKey).catch(() => {});
-
-      if (terminal.status === 'SUCCEEDED') {
-        await extensionLogger?.logTaskCompleted?.(
-          { taskType: command.type, commandId: command.id },
-          terminal.result,
-          `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`
-        );
-        if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-        return { ok: true, importedCount: payload.rowCount, failedCount: 0, amazonBatchId };
-      } else {
-        await extensionLogger?.logTaskFailed?.(
-          { taskType: command.type, commandId: command.id },
-          new Error(terminal.result?.diagnostics?.[0] || 'Amazon rejected tracking feed'),
-          `Tracking upload rejected by Amazon`
-        );
-        if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-        throw new Error(terminal.result?.diagnostics?.[0] || 'Amazon rejected tracking feed');
-      }
+      if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
+      return result;
     }
 
     // Only if still not terminal after ~3.5 minutes, transition to WAITING_AMAZON and park
@@ -2265,6 +2244,28 @@ async function runTrackingUpload({ command, leaseToken, onProgress }) {
     throw error;
   }
 }
+async function saveTrackingResult({ command, root, headers, body, submissionId, terminal, amazonBatchId }) {
+  const data = await sendTrackingResult(`${root}/agent/commands/${command.id}/tracking-submissions/${submissionId}/terminal`, {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ ...body, ...terminal }),
+  });
+  await chrome.storage.local.remove(`trackingWatch:${submissionId}`).catch(() => {});
+
+  const context = { taskType: command.type, commandId: command.id, backendConfirmed: true };
+  if (data.status === 'FAILED') {
+    await extensionLogger?.logTaskFailed?.(context, new Error(data.errorMessage || 'Amazon rejected tracking feed'));
+  } else if (data.status === 'PARTIAL_FAILED') {
+    await extensionLogger?.logInfo?.(
+      `Tracking upload partially failed: ${data.result.importedCount} accepted, ${data.result.failedCount} failed`,
+      { ...context, activityStatus: data.status },
+    );
+  } else {
+    await extensionLogger?.logTaskCompleted?.(context, data.result, `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`);
+  }
+  return { terminalStatus: data.status };
+}
+
 async function reconcileTrackingWatch({ command, leaseToken, payload, watch, root, headers, body, onProgress }) {
   const { tabId, ownsTab } = await ensureSellerCentralFeedsTab();
   try {
@@ -2360,31 +2361,11 @@ async function reconcileTrackingWatch({ command, leaseToken, payload, watch, roo
       return { deferred: true, submissionId: payload.submissionId };
     }
 
-    const response = await fetch(`${root}/agent/commands/${command.id}/tracking-submissions/${payload.submissionId}/terminal`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ ...body, ...terminal }),
+    const result = await saveTrackingResult({
+      command, root, headers, body, submissionId: payload.submissionId, terminal, amazonBatchId,
     });
-    if (!response.ok) throw new Error('Tracking terminal state was rejected');
-    await chrome.storage.local.remove(`trackingWatch:${payload.submissionId}`).catch(() => {});
-
-    if (terminal.status === 'SUCCEEDED') {
-      await extensionLogger?.logTaskCompleted?.(
-        { taskType: command.type, commandId: command.id },
-        terminal.result,
-        `Tracking upload confirmed by Amazon (Batch: ${amazonBatchId || 'Done'})`
-      );
-      if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-      return { ok: true, importedCount: payload.rowCount, failedCount: 0, amazonBatchId };
-    } else {
-      await extensionLogger?.logTaskFailed?.(
-        { taskType: command.type, commandId: command.id },
-        new Error(terminal.result?.diagnostics?.[0] || 'Upload tracking failed'),
-        `Tracking upload rejected by Amazon`
-      );
-      if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
-      throw new Error(terminal.result?.diagnostics?.[0] || 'Upload tracking failed');
-    }
+    if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
+    return result;
   } catch (error) {
     if (ownsTab) await chrome.tabs.remove(tabId).catch(() => {});
     throw error;
