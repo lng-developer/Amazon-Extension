@@ -82,8 +82,7 @@ async function renderLogs() {
     const meta = document.createElement('p');
     const batchId = run.events[0]?.context?.batchId;
     const progress = run.totalDays ? ` · ${run.processedDays}/${run.totalDays} days` : '';
-    const queuedReport = run.type === 'IMPORT_NEW_ORDERS' && run.status !== 'SUCCEEDED'
-      && run.events.some(event => event.context?.orderReportQueued === true) ? ` · ${ORDER_REPORT_QUEUED_MESSAGE}` : '';
+    const queuedReport = run.orderReportQueued && run.status !== 'SUCCEEDED' ? ` · ${ORDER_REPORT_QUEUED_MESSAGE}` : '';
     meta.textContent = `${formatVietnamTime(run.startedAt)}${batchId ? ` · ${batchId}` : ''}${progress}${queuedReport}`;
     card.append(header, meta);
     if (run.error) {

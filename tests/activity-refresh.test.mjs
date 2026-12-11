@@ -97,10 +97,18 @@ test('Activity retains a report accepted with HTTP 202 when command completion r
     },
   }), /Command is no longer completable/);
 
-  const card = await renderActivity(await logger.getEvents(), [{ id: 'order-1', status: 'FAILED', errorMessage }]);
+  const events = await logger.getEvents();
+  const card = await renderActivity(events, [{ id: 'order-1', status: 'FAILED', errorMessage }]);
   assert.equal(fetchUpload.mock.callCount(), 1);
   assert.equal(recordedBeforeCompletion[0], true);
   assert.equal(card.children[0].children[1].textContent, 'FAILED');
   assert.match(card.children[1].textContent, /Report queued/);
   assert.equal(card.children[2].textContent, errorMessage);
+
+  const staleCard = await renderActivity(events, [{
+    id: 'order-1', status: 'RUNNING', leaseExpiresAt: '2000-01-01T00:00:00.000Z',
+  }]);
+  assert.equal(staleCard.children[0].children[1].textContent, 'Không xác định');
+  assert.match(staleCard.children[1].textContent, /Report queued/);
+  assert.equal(staleCard.children[2].textContent, errorMessage);
 });
