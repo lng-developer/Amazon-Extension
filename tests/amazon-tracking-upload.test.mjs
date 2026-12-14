@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import test from 'node:test';
 import vm from 'node:vm';
 import { sendTrackingResult, sha256, validateTrackingPayload } from '../amazonTrackingUpload.js';
-import { extractFeedHistoryIds, findNewFeedRow, findFeedRow, readTrackingFeedReport, terminalFeedResult } from '../amazonFeedHistory.js';
+import { extractFeedHistoryIds, findNewFeedRow, findFeedRow, readTrackingFeedReport } from '../amazonFeedHistory.js';
 
 const tsv = 'order-id\tship-date\tcarrier-code\ttracking-number\tship-method\r\n114-1234567-1234567\t2026-09-28\tUSPS\t9400\tStandard\r\n';
 
@@ -15,19 +15,12 @@ test('extracts stable candidate ids from Feed History rows', () => {
   assert.deepEqual(extractFeedHistoryIds(['Feed ID 123456789 complete', '123456789 duplicate']), ['123456789']);
 });
 
-test('waits when Feed History has no unique new row and recognizes terminal results', () => {
+test('waits when Feed History has no unique new row', () => {
   assert.equal(findNewFeedRow(['123456789 DONE', '987654321 PROCESSING'], ['123456789']), '987654321 PROCESSING');
   assert.equal(findNewFeedRow(['123456789 DONE', '987654321 PROCESSING'], []), null);
   assert.equal(findFeedRow(['123456789 DONE', '987654321 PROCESSING'], { amazonBatchId: '987654321' }), '987654321 PROCESSING');
-  assert.equal(terminalFeedResult('987654321 DONE'), null);
-  assert.equal(terminalFeedResult('987654321 DONE', '   '), null);
-  assert.equal(terminalFeedResult('987654321 DONE', '<html>Sign in</html>'), null);
-  assert.equal(terminalFeedResult('987654321 DONE', 'Access denied'), null);
-  assert.equal(terminalFeedResult('987654321 DONE Number of records that were activated: 0 Number of records with errors: 0'), null);
   assert.equal(findNewFeedRow(['123456789 CANCELLED', '987654321 PROCESSING'], ['123456789']), '987654321 PROCESSING');
-  assert.equal(terminalFeedResult('987654321\tDec 11, 2026\tCANCELLED').status, 'FAILED');
   assert.equal(findFeedRow(['9876543210 DONE', '123456789 DONE'], { amazonBatchId: '987654321' }), null);
-  assert.equal(terminalFeedResult('Status: Done Number of records processed from this upload: 1 Number of records that were activated: 1 Number of records with errors: 0').status, 'SUCCEEDED');
 });
 
 test('waits for the uploaded filename when history contains unrelated files', () => {
@@ -54,12 +47,20 @@ test('reads the processing report link for the exact watched batch', async (t) =
       { innerText: 'Download processing report', href: reportUrl },
     ] },
   ];
-  const report = 'Number of records processed\t1\nNumber of records successful\t1';
+  const report = `\ufeffNumber of records processed\t1\r\n${'Details '.repeat(300)}\r\n`;
+  let reportReady = false;
   const previousChrome = globalThis.chrome;
   globalThis.chrome = { scripting: { executeScript: async ({ func, args }) => {
     if (args) {
       assert.deepEqual(args, [reportUrl]);
-      return [{ result: report }];
+      const result = await vm.runInNewContext(`(${func})`, {
+        AbortSignal, TextDecoder,
+        fetch: async href => {
+          assert.equal(href, reportUrl);
+          return { ok: reportReady, arrayBuffer: async () => new TextEncoder().encode(report).buffer };
+        },
+      })(...args);
+      return [{ result }];
     }
     const result = vm.runInNewContext(`(${func})()`, { document: { querySelectorAll: () => rows } });
     return [{ result }];
@@ -69,9 +70,11 @@ test('reads the processing report link for the exact watched batch', async (t) =
     else globalThis.chrome = previousChrome;
   });
 
+  assert.deepEqual(await readTrackingFeedReport(1, { amazonBatchId: '987654321' }), { amazonBatchId: '987654321' });
+  reportReady = true;
   const result = await readTrackingFeedReport(1, { amazonBatchId: '987654321' });
   assert.equal(result.amazonBatchId, '987654321');
-  assert.equal(result.terminal.result.processingReport, report);
+  assert.deepEqual(result.evidence, { feedHistory: '987654321 DONE', processingReport: report });
   assert.equal(await readTrackingFeedReport(1, { amazonBatchId: '999999999' }), null);
 });
 

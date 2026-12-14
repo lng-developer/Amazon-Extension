@@ -4,7 +4,6 @@ import test from 'node:test';
 import vm from 'node:vm';
 import { sha256, validateTrackingPayload } from '../amazonTrackingUpload.js';
 import { pollExtensionCommand } from '../extensionCommandClient.js';
-import { terminalFeedResult } from '../amazonFeedHistory.js';
 import { createTrackingWatch } from '../amazonTrackingWatch.js';
 
 const connection = { base: 'https://example.test', token: 'token', clientId: 'rdc-1', label: 'RDC 1' };
@@ -26,7 +25,7 @@ function createFixture() {
       assert.equal(watch.submissionId, batch.submissionId);
       return {
         amazonBatchId: '987654321',
-        terminal: terminalFeedResult('987654321 DONE', reportText),
+        evidence: { feedHistory: '987654321 DONE', ...(reportText && { processingReport: reportText }) },
       };
     },
     fetchImpl: async (url, options) => {
@@ -36,7 +35,15 @@ function createFixture() {
       assert.equal(options.headers.Authorization, 'Bearer token');
       const action = url.split('/').at(-1);
       calls.push({ action, body });
-      if (action === 'terminal' && rejectTerminal) return { ok: false, status: 409 };
+      if (action === 'terminal') {
+        assert.equal(body.status, undefined);
+        assert.equal(body.result.importedCount, undefined);
+        assert.equal(body.result.failedCount, undefined);
+        if (rejectTerminal) return { ok: false, status: 409 };
+        if (!body.result.processingReport) {
+          return { ok: true, json: async () => ({ data: { status: 'WAITING_AMAZON' } }) };
+        }
+      }
       return { ok: true, json: async () => ({ data: { status: 'PARTIAL_FAILED', result: { importedCount: 1, failedCount: 1 } } }) };
     },
   };
@@ -51,7 +58,8 @@ test('a reportless DONE is kept across an extension restart and a later poll app
 
   const beforeReport = createTrackingWatch(fixture.options);
   assert.equal(await beforeReport.resume(connection), null);
-  assert.deepEqual(fixture.calls.map(call => call.action), ['submitted', 'waiting', 'batch']);
+  assert.deepEqual(fixture.calls.map(call => call.action), ['submitted', 'waiting', 'batch', 'terminal']);
+  assert.deepEqual(fixture.calls.at(-1).body.result, { feedHistory: '987654321 DONE' });
   assert.equal(Object.keys(fixture.records).length, 1);
 
   fixture.setReport(report);
@@ -60,7 +68,7 @@ test('a reportless DONE is kept across an extension restart and a later poll app
   assert.equal(result.id, batch.commandId);
   assert.equal(result.status, 'PARTIAL_FAILED');
   assert.equal(fixture.calls.at(-1).body.result.processingReport, report);
-  assert.deepEqual(fixture.calls.map(call => call.action), ['submitted', 'waiting', 'batch', 'terminal']);
+  assert.deepEqual(fixture.calls.map(call => call.action), ['submitted', 'waiting', 'batch', 'terminal', 'terminal']);
   assert.deepEqual(fixture.records, {});
   assert.equal(await afterReport.resume(connection), null);
 });
@@ -197,12 +205,13 @@ test('the extension command poll retrieves the report after worker restart witho
 
   assert.equal((await loadWorker()({ ingestToken: connection.token })).status, 'WAITING_AMAZON');
   assert.equal(await loadWorker()({ ingestToken: connection.token }), null);
-  assert.equal(requests.includes('terminal'), false);
+  assert.equal(requests.filter(action => action === 'terminal').length, 1);
+  assert.equal(Object.keys(fixture.records).length, 1);
   assert.ok(historyReads > 2, 'the same tab must allow time for Feed History to render');
   fixture.setReport(report);
   assert.equal((await loadWorker()({ ingestToken: connection.token })).status, 'PARTIAL_FAILED');
   assert.equal(uploads, 1);
-  assert.equal(requests.filter(action => action === 'terminal').length, 1);
+  assert.equal(requests.filter(action => action === 'terminal').length, 2);
   assert.deepEqual(openedTabs.map(tab => tab.active), [true, false, false]);
   assert.deepEqual(closedTabs, [1, 2, 3]);
 });
