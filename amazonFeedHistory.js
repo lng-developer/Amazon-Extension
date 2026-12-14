@@ -38,59 +38,6 @@ export function findFeedRow(rows = [], {
   return findNewFeedRow(rows, beforeBatchIds);
 }
 
-export function terminalFeedResult(row = '', reportText = null) {
-  const text = getRowText(row);
-  const value = text.toUpperCase();
-  const isProcessingReport = /(?:^|[\t\r\n])(?:number of records (?:processed|successful)|original-record-number)\t/i;
-  const report = typeof reportText === 'string' && !/^\s*</.test(reportText) && isProcessingReport.test(reportText) ? reportText : '';
-
-  // Parse counts from report text or row text
-  let importedCount = 0;
-  let failedCount = 0;
-
-  const activatedMatch = text.match(/records that were activated:\s*(\d+)/i) || report.match(/records successful\s*(\d+)/i);
-  const errorMatch = text.match(/records with errors:\s*(\d+)/i) || report.match(/records with errors\s*(\d+)/i);
-
-  if (activatedMatch) importedCount = parseInt(activatedMatch[1], 10);
-  if (errorMatch) failedCount = parseInt(errorMatch[1], 10);
-
-  const diagnostics = [];
-  if (report) {
-    diagnostics.push(report.slice(0, 2000));
-  } else if (activatedMatch || errorMatch) {
-    diagnostics.push(text.slice(0, 500));
-  }
-
-  if (/\b(?:DONE|COMPLETE|COMPLETED|SUCCESS|SUCCEEDED)\b/.test(value)) {
-    if (!report && !importedCount && !failedCount) return null;
-    const isSuccess = failedCount === 0;
-    return {
-      status: isSuccess ? 'SUCCEEDED' : 'FAILED',
-      result: {
-        importedCount,
-        failedCount,
-        diagnostics,
-        ...(report ? { processingReport: report } : {}),
-      },
-    };
-  }
-
-  if (/\bSTATUS\s*:\s*(?:ERROR|FAILED|CANCELLED)\b/.test(value)
-    || value.split(/[\r\n\t]+/).some(field => /^(?:\d{6,} +)?(?:ERROR|FAILED|CANCELLED)$/.test(field.trim()))) {
-    return {
-      status: 'FAILED',
-      result: {
-        importedCount: 0,
-        failedCount: failedCount || 1,
-        diagnostics: diagnostics.length ? diagnostics : [text.slice(0, 500)],
-        ...(report ? { processingReport: report } : {}),
-      },
-    };
-  }
-
-  return null;
-}
-
 async function readFeedHistory(tabId) {
   const [result] = await chrome.scripting.executeScript({
     target: { tabId },
@@ -130,13 +77,21 @@ export async function readTrackingFeedReport(tabId, watch) {
       func: async href => {
         try {
           const response = await fetch(href, { signal: AbortSignal.timeout(10000) });
-          return response.ok ? await response.text() : null;
+          if (!response.ok) return null;
+          return new TextDecoder('utf-8', { ignoreBOM: true }).decode(await response.arrayBuffer());
         } catch {
           return null;
         }
       },
     });
     reportText = report?.result;
+    if (!reportText?.trim()) return { amazonBatchId };
   }
-  return { amazonBatchId, terminal: terminalFeedResult(row, reportText) };
+  return {
+    amazonBatchId,
+    evidence: {
+      feedHistory: getRowText(row),
+      ...(reportText && { processingReport: reportText }),
+    },
+  };
 }

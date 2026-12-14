@@ -63,11 +63,11 @@ export function createTrackingWatch({ storage, readReport, fetchImpl = fetch }) 
       await post('batch', { amazonBatchId: watch.amazonBatchId });
       await save({ batchRecorded: true });
     }
-    if (!result?.terminal) return null;
+    if (!result?.evidence || !watch.amazonBatchId) return null;
 
     let data;
     try {
-      data = await sendTrackingResult(`${path}/terminal`, request(result.terminal), fetchImpl);
+      data = await sendTrackingResult(`${path}/terminal`, request({ result: result.evidence }), fetchImpl);
     } catch (error) {
       if (error.httpStatus === 409) return null;
       throw error;

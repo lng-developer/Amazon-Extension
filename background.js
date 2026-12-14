@@ -2085,8 +2085,8 @@ const trackingWatch = createTrackingWatch({
       let result;
       for (let attempt = 0; attempt < 4; attempt++) {
         if (attempt) await new Promise(resolve => setTimeout(resolve, 1500));
-        result = await readTrackingFeedReport(tab.id, watch);
-        if (result?.terminal) break;
+        result = (await readTrackingFeedReport(tab.id, watch)) || result;
+        if (result?.evidence?.processingReport) break;
       }
       return result;
     } finally {
