@@ -91,7 +91,7 @@ export async function pollExtensionCommand({ base, token, client, runImport, run
       : command.type === 'IMPORT_ADS_SPEND'
         ? await runAds({ dateFrom: command.dateFrom, dateTo: command.dateTo, dryRun: false })
         : command.type === 'IMPORT_TRANSACTIONS'
-          ? await runTransactions({ dateFrom: command.dateFrom, dateTo: command.dateTo, onProgress, activity })
+          ? await runTransactions({ dateFrom: command.dateFrom, dateTo: command.dateTo, deferredDateFrom: command.deferredDateFrom, onProgress, activity })
           : command.type === 'IMPORT_SETTLEMENTS'
             ? await runSettlements({ dateFrom: command.dateFrom, dateTo: command.dateTo, onProgress, activity })
         : null;

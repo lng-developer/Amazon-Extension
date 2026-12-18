@@ -29,7 +29,7 @@ test('maps Amazon transaction cells to the downloadable CSV columns', () => {
   ].join('\n'));
 });
 
-test('fetches Released and Deferred partitions sequentially without overlapping All', async () => {
+test('fetches Deferred before Released partitions sequentially without overlapping All', async () => {
   const calls = [];
   const fetchImpl = async (url) => {
     const parsed = new URL(url);
@@ -43,12 +43,12 @@ test('fetches Released and Deferred partitions sequentially without overlapping 
 
   const csv = await fetchTransactionsCsv({ dateFrom: '2026-09-06', dateTo: '2026-09-07', fetchImpl, limit: 1, sleep: async () => {} });
   assert.equal(calls.length, 3);
-  assert.match(String(calls[1]), /offset=2/);
+  assert.match(String(calls[2]), /offset=2/);
   assert.equal(csv.split('\n').length, 3);
-  assert.equal(calls[0].searchParams.get('category'), 'DEFAULT');
-  assert.equal(calls[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==RELEASE)');
-  assert.equal(calls[2].searchParams.get('category'), 'DEFERRED');
-  assert.equal(calls[2].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==HOLD)');
+  assert.equal(calls[0].searchParams.get('category'), 'DEFERRED');
+  assert.equal(calls[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==HOLD)');
+  assert.equal(calls[1].searchParams.get('category'), 'DEFAULT');
+  assert.equal(calls[1].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==RELEASE)');
 });
 
 test('rejects an Amazon response with posted dates outside the requested range', async () => {
@@ -63,7 +63,7 @@ test('rejects an Amazon response with posted dates outside the requested range',
   );
 });
 
-test('uses Amazon Payments default page size', async () => {
+test('uses Amazon Payments 50-row page size by default', async () => {
   const calls = [];
   await fetchTransactionsCsv({
     dateFrom: '2026-09-13',
@@ -73,7 +73,7 @@ test('uses Amazon Payments default page size', async () => {
       return { ok: true, json: async () => page(1, [], 0) };
     },
   });
-  assert.equal(new URL(calls[0]).searchParams.get('limit'), '10');
+  assert.equal(new URL(calls[0]).searchParams.get('limit'), '50');
 });
 
 test('uses fixed UTC+7 boundaries and CSV dates regardless of the RDC timezone', async () => {
@@ -88,7 +88,8 @@ test('uses fixed UTC+7 boundaries and CSV dates regardless of the RDC timezone',
       return { ok: true, json: async () => page(1, [row(1789491600000), row(1789577999999)]) };
     },
   });
-  assert.equal(requests[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1789491600000);(endTimestamp==1789577999999);(transactionstatus==RELEASE)');
+  assert.equal(requests[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1789491600000);(endTimestamp==1789577999999);(transactionstatus==HOLD)');
+  assert.equal(requests[1].searchParams.get('fiqlFiltersString'), '(startTimestamp==1789491600000);(endTimestamp==1789577999999);(transactionstatus==RELEASE)');
   assert.equal(summarizeTransactionCsv(csv).postedDateMin, '2026-09-16');
   assert.equal(summarizeTransactionCsv(csv).postedDateMax, '2026-09-16');
 });
@@ -108,6 +109,16 @@ test('reports safe page diagnostics without transaction details', async () => {
   });
 
   assert.deepEqual(diagnostics[0], {
+    statusFilter: 'HOLD',
+    offset: 1,
+    pageNumber: 1,
+    totalRows: 0,
+    returnedRows: 0,
+    postedAtMin: null,
+    postedAtMax: null,
+  });
+  assert.deepEqual(diagnostics[1], {
+    statusFilter: 'RELEASE',
     offset: 1,
     pageNumber: 1,
     totalRows: 1,
@@ -211,12 +222,43 @@ test('combines Released (DEFAULT) and Deferred (DEFERRED) rows with MATURITY_DAT
   });
 
   assert.equal(calls.length, 2);
-  assert.equal(calls[0].searchParams.get('category'), 'DEFAULT');
-  assert.match(calls[0].searchParams.get('fiqlFiltersString'), /\(transactionstatus==RELEASE\)/);
-  assert.equal(calls[1].searchParams.get('category'), 'DEFERRED');
-  assert.match(calls[1].searchParams.get('fiqlFiltersString'), /\(transactionstatus==HOLD\)/);
-  const [headerLine, relLine, defLine] = csv.split('\n');
+  assert.equal(calls[0].searchParams.get('category'), 'DEFERRED');
+  assert.match(calls[0].searchParams.get('fiqlFiltersString'), /\(transactionstatus==HOLD\)/);
+  assert.equal(calls[1].searchParams.get('category'), 'DEFAULT');
+  assert.match(calls[1].searchParams.get('fiqlFiltersString'), /\(transactionstatus==RELEASE\)/);
+  const [headerLine, defLine, relLine] = csv.split('\n');
   assert.match(headerLine, /"Est\. Transaction Release Date","Deferral Reason"/);
-  assert.match(relLine, /"Released","Order Payment","114-0162257-4064221".*"",""/);
   assert.match(defLine, /"Deferred","Order Payment","113-5653622-1973063".*"2027-01-05T07:59:59\.000Z","Delivery Date Policy"/);
+  assert.match(relLine, /"Released","Order Payment","114-0162257-4064221".*"",""/);
+});
+
+test('widens only the Deferred (HOLD) window when deferredDateFrom is provided', async () => {
+  const calls = [];
+  const oldDeferredPostedAt = new Date('2026-12-01T10:00:00+07:00').getTime();
+  const recentReleasedPostedAt = new Date('2026-12-18T10:00:00+07:00').getTime();
+  const csv = await fetchTransactionsCsv({
+    dateFrom: '2026-12-16',
+    dateTo: '2026-12-18',
+    deferredDateFrom: '2026-11-19',
+    sleep: async () => {},
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      calls.push(parsed);
+      if (parsed.searchParams.get('category') === 'DEFERRED') {
+        return { ok: true, json: async () => page(1, [row(oldDeferredPostedAt)], 1) };
+      }
+      return { ok: true, json: async () => page(1, [row(recentReleasedPostedAt)], 1) };
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(
+    calls[0].searchParams.get('fiqlFiltersString'),
+    `(startTimestamp==${new Date('2026-11-19T00:00:00.000+07:00').getTime()});(endTimestamp==${new Date('2026-12-18T23:59:59.999+07:00').getTime()});(transactionstatus==HOLD)`,
+  );
+  assert.equal(
+    calls[1].searchParams.get('fiqlFiltersString'),
+    `(startTimestamp==${new Date('2026-12-16T00:00:00.000+07:00').getTime()});(endTimestamp==${new Date('2026-12-18T23:59:59.999+07:00').getTime()});(transactionstatus==RELEASE)`,
+  );
+  assert.equal(csv.split('\n').length, 3);
 });

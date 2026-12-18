@@ -1306,8 +1306,8 @@ async function runExportAdsSpend({ dateFrom, dateTo, dryRun = false, preview = f
   }, { createTaskTab: true });
 }
 
-async function fetchTransactionsCsvFromAmazon({ dateFrom, dateTo, onPage }) {
-  return fetchAmazonTransactionsCsv({ dateFrom, dateTo, onPage });
+async function fetchTransactionsCsvFromAmazon({ dateFrom, dateTo, deferredDateFrom, onPage }) {
+  return fetchAmazonTransactionsCsv({ dateFrom, dateTo, deferredDateFrom, onPage });
 }
 
 async function sha256Key(value) {
@@ -1640,10 +1640,17 @@ async function recordSettlementImport(referenceId, entry) {
   await writeSettlementImportHistory(history);
 }
 
-async function runImportTransactions({ dateFrom, dateTo, onProgress = async () => {}, activity = {} } = {}) {
+async function runImportTransactions({ dateFrom, dateTo, deferredDateFrom, onProgress = async () => {}, activity = {} } = {}) {
   if (transactionImportRunning) throw new Error('Transaction import already running; wait for the current task');
   transactionImportRunning = true;
-  const context = { ...activity, runId: activity.commandId || crypto.randomUUID(), dateFrom, dateTo, taskId: `transactions_${dateFrom}_${dateTo}` };
+  const context = {
+    ...activity,
+    runId: activity.commandId || crypto.randomUUID(),
+    dateFrom,
+    dateTo,
+    ...(deferredDateFrom ? { deferredDateFrom } : {}),
+    taskId: `transactions_${dateFrom}_${dateTo}`,
+  };
   let batchId;
   let pendingKey;
   try {
@@ -1652,7 +1659,7 @@ async function runImportTransactions({ dateFrom, dateTo, onProgress = async () =
     if (!dateFrom || !dateTo) throw new Error("dateFrom and dateTo are required");
     await extensionLogger.logTaskProcessing(context, 'Transaction task started');
     const { transactionsImportUrl, base } = deriveApiUrls(ingestUrl);
-    pendingKey = `transactionBatch:${await sha256Key(`${ingestUrl}|${ingestToken}|${marketplaceCode || 'US'}|${dateFrom}|${dateTo}`)}`;
+    pendingKey = `transactionBatch:${await sha256Key(`${ingestUrl}|${ingestToken}|${marketplaceCode || 'US'}|${dateFrom}|${dateTo}|${deferredDateFrom || ''}`)}`;
     batchId = (await chrome.storage.local.get(pendingKey))[pendingKey];
     let result;
     if (!batchId) {
@@ -1660,6 +1667,7 @@ async function runImportTransactions({ dateFrom, dateTo, onProgress = async () =
       const csv = await fetchTransactionsCsvFromAmazon({
         dateFrom,
         dateTo,
+        deferredDateFrom,
         onPage: async (diagnostic) => {
           await onProgress({ stage: 'FETCHING', ...diagnostic });
           await extensionLogger.logInfo('Transaction page fetched', { ...context, ...diagnostic });

@@ -3,9 +3,10 @@ const AMAZON_REQUEST_TIMEOUT_MS = 30_000;
 const BASE_HEADERS = ['Date', 'Transaction Status', 'Transaction type', 'Order ID', 'Product Details', 'Total product charges', 'Total promotional rebates', 'Amazon fees', 'Other', 'Total (USD)'];
 const DEFERRED_EXTRA_HEADERS = ['Est. Transaction Release Date', 'Deferral Reason'];
 const STATUS_PARTITIONS = Object.freeze([
-  { statusFilter: 'RELEASE', category: 'DEFAULT', defaultStatus: 'Released' },
   { statusFilter: 'HOLD', category: 'DEFERRED', defaultStatus: 'Deferred' },
+  { statusFilter: 'RELEASE', category: 'DEFAULT', defaultStatus: 'Released' },
 ]);
+const MAX_PARTITION_ROWS = 5000;
 
 const sleepDefault = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -133,12 +134,13 @@ async function fetchPage({ fetchImpl, startTimestamp, endTimestamp, offset, limi
   throw new Error('Amazon transaction request failed');
 }
 
-function pageDiagnostic({ page, offset, totalRows, rows }) {
+function pageDiagnostic({ page, offset, totalRows, rows, statusFilter }) {
   const postedAts = rows
     .map((row) => Number((row.tableCells || []).find((cell) => cell.columnIdentifier === 'POSTED_DATE')?.value?.dateEpochMillis))
     .filter(Number.isFinite)
     .sort((left, right) => left - right);
   return {
+    statusFilter,
     offset,
     pageNumber: Number(page.tableMetadata?.pageNumber || offset),
     totalRows,
@@ -190,7 +192,7 @@ async function fetchStatusPartition({
     });
     const pageRows = (page.tableRows || []).map((row) => withDefaultStatus(row, defaultStatus));
     total = Number(page.tableMetadata?.numberOfRows ?? rows.length + pageRows.length);
-    const diagnostic = pageDiagnostic({ page, offset, totalRows: total, rows: pageRows });
+    const diagnostic = pageDiagnostic({ page, offset, totalRows: total, rows: pageRows, statusFilter });
     await onPage(diagnostic);
     assertRowsWithinRequestedRange(pageRows, startTimestamp, endTimestamp, dateFrom, dateTo, diagnostic);
     rows.push(...pageRows);
@@ -200,24 +202,25 @@ async function fetchStatusPartition({
   return rows.slice(0, total ?? rows.length);
 }
 
-export async function fetchTransactionsCsv({ dateFrom, dateTo, fetchImpl = fetch, limit = 10, sleep = sleepDefault, timeoutMs = AMAZON_REQUEST_TIMEOUT_MS, onPage = async () => {} } = {}) {
-  const startTimestamp = timestamp(dateFrom);
+export async function fetchTransactionsCsv({ dateFrom, dateTo, deferredDateFrom, fetchImpl = fetch, limit = 50, sleep = sleepDefault, timeoutMs = AMAZON_REQUEST_TIMEOUT_MS, onPage = async () => {} } = {}) {
   const endTimestamp = timestamp(dateTo, true);
-  const totalLimit = 5000;
   const rows = [];
   for (const partition of STATUS_PARTITIONS) {
+    const partitionDateFrom = partition.statusFilter === 'HOLD' && deferredDateFrom && deferredDateFrom < dateFrom
+      ? deferredDateFrom
+      : dateFrom;
     const partitionRows = await fetchStatusPartition({
       ...partition,
-      startTimestamp,
+      startTimestamp: timestamp(partitionDateFrom),
       endTimestamp,
-      dateFrom,
+      dateFrom: partitionDateFrom,
       dateTo,
       fetchImpl,
       limit,
       sleep,
       timeoutMs,
       onPage,
-      remainingLimit: totalLimit - rows.length,
+      remainingLimit: MAX_PARTITION_ROWS,
     });
     rows.push(...partitionRows);
   }
