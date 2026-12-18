@@ -29,20 +29,26 @@ test('maps Amazon transaction cells to the downloadable CSV columns', () => {
   ].join('\n'));
 });
 
-test('fetches all pages sequentially and returns one CSV', async () => {
+test('fetches Released and Deferred partitions sequentially without overlapping All', async () => {
   const calls = [];
   const fetchImpl = async (url) => {
-    calls.push(String(url));
-    const pageNumber = Number(new URL(url).searchParams.get('offset'));
+    const parsed = new URL(url);
+    calls.push(parsed);
+    const pageNumber = Number(parsed.searchParams.get('offset'));
+    if (parsed.searchParams.get('category') === 'DEFERRED') {
+      return { ok: true, json: async () => page(1, [], 0) };
+    }
     return { ok: true, json: async () => page(pageNumber, [row(Date.UTC(2026, 8, 6, 12))], 2) };
   };
 
   const csv = await fetchTransactionsCsv({ dateFrom: '2026-09-06', dateTo: '2026-09-07', fetchImpl, limit: 1, sleep: async () => {} });
-  assert.equal(calls.length, 2);
-  assert.match(calls[1], /offset=2/);
+  assert.equal(calls.length, 3);
+  assert.match(String(calls[1]), /offset=2/);
   assert.equal(csv.split('\n').length, 3);
-  const request = new URL(calls[0]);
-  assert.equal(request.searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999)');
+  assert.equal(calls[0].searchParams.get('category'), 'DEFAULT');
+  assert.equal(calls[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==RELEASE)');
+  assert.equal(calls[2].searchParams.get('category'), 'DEFERRED');
+  assert.equal(calls[2].searchParams.get('fiqlFiltersString'), '(startTimestamp==1788627600000);(endTimestamp==1788800399999);(transactionstatus==HOLD)');
 });
 
 test('rejects an Amazon response with posted dates outside the requested range', async () => {
@@ -71,15 +77,18 @@ test('uses Amazon Payments default page size', async () => {
 });
 
 test('uses fixed UTC+7 boundaries and CSV dates regardless of the RDC timezone', async () => {
-  let request;
+  const requests = [];
   const csv = await fetchTransactionsCsv({
     dateFrom: '2026-09-16', dateTo: '2026-09-16',
     fetchImpl: async (url) => {
-      request = url;
+      requests.push(url);
+      if (url.searchParams.get('category') === 'DEFERRED') {
+        return { ok: true, json: async () => page(1, [], 0) };
+      }
       return { ok: true, json: async () => page(1, [row(1789491600000), row(1789577999999)]) };
     },
   });
-  assert.equal(request.searchParams.get('fiqlFiltersString'), '(startTimestamp==1789491600000);(endTimestamp==1789577999999)');
+  assert.equal(requests[0].searchParams.get('fiqlFiltersString'), '(startTimestamp==1789491600000);(endTimestamp==1789577999999);(transactionstatus==RELEASE)');
   assert.equal(summarizeTransactionCsv(csv).postedDateMin, '2026-09-16');
   assert.equal(summarizeTransactionCsv(csv).postedDateMax, '2026-09-16');
 });
@@ -90,17 +99,22 @@ test('reports safe page diagnostics without transaction details', async () => {
     dateFrom: '2026-09-13',
     dateTo: '2026-09-13',
     onPage: async (diagnostic) => diagnostics.push(diagnostic),
-    fetchImpl: async () => ({ ok: true, json: async () => page(1, [row(Date.UTC(2026, 8, 13, 12))]) }),
+    fetchImpl: async (url) => {
+      if (url.searchParams.get('category') === 'DEFERRED') {
+        return { ok: true, json: async () => page(1, [], 0) };
+      }
+      return { ok: true, json: async () => page(1, [row(Date.UTC(2026, 8, 13, 12))]) };
+    },
   });
 
-  assert.deepEqual(diagnostics, [{
+  assert.deepEqual(diagnostics[0], {
     offset: 1,
     pageNumber: 1,
     totalRows: 1,
     returnedRows: 1,
     postedAtMin: Date.UTC(2026, 8, 13, 12),
     postedAtMax: Date.UTC(2026, 8, 13, 12),
-  }]);
+  });
 });
 
 test('fails a transaction request that does not receive an Amazon response', async () => {
@@ -147,4 +161,62 @@ test('summarizes the fetched CSV without logging transaction contents', () => {
     postedDateMin: '2026-09-13',
     postedDateMax: '2026-09-14',
   });
+});
+
+test('combines Released (DEFAULT) and Deferred (DEFERRED) rows with MATURITY_DATE and DEFERRAL_REASON', async () => {
+  const calls = [];
+  const releasedRow = {
+    rowIdentifier: 'ev-rel-1',
+    tableCells: [
+      { columnIdentifier: 'POSTED_DATE', value: { type: 'LocalizedDate', dateEpochMillis: 1797586851838 } },
+      { columnIdentifier: 'TRANSACTION_TYPE', value: { type: 'PlainText', textContent: 'Order Payment' } },
+      { columnIdentifier: 'ORDER_ID', value: { type: 'PlainText', textContent: '114-0162257-4064221' } },
+      { columnIdentifier: 'DESCRIPTION', value: { type: 'PlainText', textContent: 'Ornament' } },
+      { columnIdentifier: 'PRODUCT_CHARGES', value: { type: 'LocalizedCurrency', currency: { amount: 16.85, unit: 'USD' } } },
+      { columnIdentifier: 'PROMO_REBATES', value: { type: 'LocalizedCurrency', currency: { amount: 0, unit: 'USD' } } },
+      { columnIdentifier: 'FEES_TOTAL', value: { type: 'LocalizedCurrency', currency: { amount: -0.94, unit: 'USD' } } },
+      { columnIdentifier: 'OTHER_TOTAL', value: { type: 'LocalizedCurrency', currency: { amount: 0, unit: 'USD' } } },
+      { columnIdentifier: 'TOTAL', value: { type: 'Link', linkBody: { type: 'LocalizedCurrency', currency: { amount: 15.91, unit: 'USD' } } } },
+    ],
+  };
+  const deferredRow = {
+    rowIdentifier: 'ev-hold-1',
+    tableCells: [
+      { columnIdentifier: 'POSTED_DATE', value: { type: 'LocalizedDate', dateEpochMillis: 1797565538836 } },
+      { columnIdentifier: 'MATURITY_DATE', value: { type: 'LocalizedDate', dateEpochMillis: 1799135999000 } },
+      { columnIdentifier: 'DEFERRAL_REASON', value: { type: 'PlainText', textContent: 'Delivery Date Policy' } },
+      { columnIdentifier: 'TRANSACTION_TYPE', value: { type: 'PlainText', textContent: 'Order Payment' } },
+      { columnIdentifier: 'ORDER_ID', value: { type: 'PlainText', textContent: '113-5653622-1973063' } },
+      { columnIdentifier: 'DESCRIPTION', value: { type: 'PlainText', textContent: 'Sweatshirt' } },
+      { columnIdentifier: 'PRODUCT_CHARGES', value: { type: 'LocalizedCurrency', currency: { amount: 51.85, unit: 'USD' } } },
+      { columnIdentifier: 'PROMO_REBATES', value: { type: 'LocalizedCurrency', currency: { amount: 0, unit: 'USD' } } },
+      { columnIdentifier: 'FEES_TOTAL', value: { type: 'LocalizedCurrency', currency: { amount: -6.32, unit: 'USD' } } },
+      { columnIdentifier: 'OTHER_TOTAL', value: { type: 'LocalizedCurrency', currency: { amount: 0, unit: 'USD' } } },
+      { columnIdentifier: 'TOTAL', value: { type: 'Link', linkBody: { type: 'LocalizedCurrency', currency: { amount: 45.53, unit: 'USD' } } } },
+    ],
+  };
+
+  const csv = await fetchTransactionsCsv({
+    dateFrom: '2026-12-18',
+    dateTo: '2026-12-18',
+    sleep: async () => {},
+    fetchImpl: async (url) => {
+      const parsed = new URL(url);
+      calls.push(parsed);
+      if (parsed.searchParams.get('category') === 'DEFERRED') {
+        return { ok: true, json: async () => page(1, [deferredRow], 1) };
+      }
+      return { ok: true, json: async () => page(1, [releasedRow], 1) };
+    },
+  });
+
+  assert.equal(calls.length, 2);
+  assert.equal(calls[0].searchParams.get('category'), 'DEFAULT');
+  assert.match(calls[0].searchParams.get('fiqlFiltersString'), /\(transactionstatus==RELEASE\)/);
+  assert.equal(calls[1].searchParams.get('category'), 'DEFERRED');
+  assert.match(calls[1].searchParams.get('fiqlFiltersString'), /\(transactionstatus==HOLD\)/);
+  const [headerLine, relLine, defLine] = csv.split('\n');
+  assert.match(headerLine, /"Est\. Transaction Release Date","Deferral Reason"/);
+  assert.match(relLine, /"Released","Order Payment","114-0162257-4064221".*"",""/);
+  assert.match(defLine, /"Deferred","Order Payment","113-5653622-1973063".*"2027-01-05T07:59:59\.000Z","Delivery Date Policy"/);
 });

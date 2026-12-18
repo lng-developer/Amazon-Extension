@@ -1,6 +1,11 @@
 const AMAZON_EVENTS_URL = 'https://sellercentral.amazon.com/payments/api/events-view';
 const AMAZON_REQUEST_TIMEOUT_MS = 30_000;
-const HEADERS = ['Date', 'Transaction Status', 'Transaction type', 'Order ID', 'Product Details', 'Total product charges', 'Total promotional rebates', 'Amazon fees', 'Other', 'Total (USD)'];
+const BASE_HEADERS = ['Date', 'Transaction Status', 'Transaction type', 'Order ID', 'Product Details', 'Total product charges', 'Total promotional rebates', 'Amazon fees', 'Other', 'Total (USD)'];
+const DEFERRED_EXTRA_HEADERS = ['Est. Transaction Release Date', 'Deferral Reason'];
+const STATUS_PARTITIONS = Object.freeze([
+  { statusFilter: 'RELEASE', category: 'DEFAULT', defaultStatus: 'Released' },
+  { statusFilter: 'HOLD', category: 'DEFERRED', defaultStatus: 'Deferred' },
+]);
 
 const sleepDefault = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
 
@@ -9,22 +14,65 @@ function csvCell(value) {
   return `"${text.replaceAll('"', '""')}"`;
 }
 
-function cellText(value) {
+function cellText(value, { isoDate = false } = {}) {
   if (!value) return '';
   if (value.type === 'LocalizedDate') {
-    const date = new Date(Number(value.dateEpochMillis) + 7 * 60 * 60 * 1000);
+    const millis = Number(value.dateEpochMillis);
+    if (!Number.isFinite(millis)) return '';
+    if (isoDate) return new Date(millis).toISOString();
+    const date = new Date(millis + 7 * 60 * 60 * 1000);
     return `${date.getUTCMonth() + 1}/${date.getUTCDate()}/${date.getUTCFullYear()}`;
   }
   if (value.type === 'LocalizedCurrency') return Number(value.currency?.amount || 0).toFixed(2);
-  if (value.type === 'Link') return cellText(value.linkBody);
+  if (value.type === 'Link') return cellText(value.linkBody, { isoDate });
   return value.textContent || '';
 }
 
+function rowCellMap(row) {
+  return Object.fromEntries((row?.tableCells || []).map((cell) => [cell.columnIdentifier, cell.value]));
+}
+
+function withDefaultStatus(row, defaultStatus) {
+  const cells = rowCellMap(row);
+  if (cellText(cells.TRANSACTION_STATUS)) return row;
+  return {
+    ...row,
+    tableCells: [
+      ...(row.tableCells || []),
+      { columnIdentifier: 'TRANSACTION_STATUS', value: { type: 'PlainText', textContent: defaultStatus } },
+    ],
+  };
+}
+
 export function buildTransactionCsv(rows = []) {
-  return [HEADERS, ...rows.map((row) => {
-    const cells = Object.fromEntries((row.tableCells || []).map((cell) => [cell.columnIdentifier, cell.value]));
-    return ['POSTED_DATE', 'TRANSACTION_STATUS', 'TRANSACTION_TYPE', 'ORDER_ID', 'DESCRIPTION', 'PRODUCT_CHARGES', 'PROMO_REBATES', 'FEES_TOTAL', 'OTHER_TOTAL', 'TOTAL']
-      .map((key) => csvCell(cellText(cells[key]))).join(',');
+  const hasDeferredColumns = rows.some((row) => {
+    const cells = rowCellMap(row);
+    return Boolean(cells.MATURITY_DATE || cells.DEFERRAL_REASON);
+  });
+  const headers = hasDeferredColumns ? [...BASE_HEADERS, ...DEFERRED_EXTRA_HEADERS] : BASE_HEADERS;
+  return [headers, ...rows.map((row) => {
+    const cells = rowCellMap(row);
+    const statusText = cellText(cells.TRANSACTION_STATUS)
+      || (cells.MATURITY_DATE || cells.DEFERRAL_REASON ? 'Deferred' : '');
+    const values = [
+      cellText(cells.POSTED_DATE),
+      statusText,
+      cellText(cells.TRANSACTION_TYPE),
+      cellText(cells.ORDER_ID),
+      cellText(cells.DESCRIPTION),
+      cellText(cells.PRODUCT_CHARGES),
+      cellText(cells.PROMO_REBATES),
+      cellText(cells.FEES_TOTAL),
+      cellText(cells.OTHER_TOTAL),
+      cellText(cells.TOTAL),
+    ];
+    if (hasDeferredColumns) {
+      values.push(
+        cellText(cells.MATURITY_DATE, { isoDate: true }),
+        cellText(cells.DEFERRAL_REASON),
+      );
+    }
+    return values.map(csvCell).join(',');
   })].map((line) => Array.isArray(line) ? line.map(csvCell).join(',') : line).join('\n');
 }
 
@@ -50,13 +98,17 @@ function timestamp(date, endOfDay = false) {
   return value;
 }
 
-async function fetchPage({ fetchImpl, startTimestamp, endTimestamp, offset, limit, timeoutMs }) {
+async function fetchPage({ fetchImpl, startTimestamp, endTimestamp, offset, limit, timeoutMs, statusFilter, category }) {
   const url = new URL(AMAZON_EVENTS_URL);
   url.searchParams.set('limit', String(limit));
   url.searchParams.set('offset', String(offset));
   url.searchParams.set('accountType', 'PAYABLE');
-  url.searchParams.set('fiqlFiltersString', `(startTimestamp==${startTimestamp});(endTimestamp==${endTimestamp})`);
+  url.searchParams.set(
+    'fiqlFiltersString',
+    `(startTimestamp==${startTimestamp});(endTimestamp==${endTimestamp});(transactionstatus==${statusFilter})`,
+  );
   url.searchParams.set('sortType', 'DESC');
+  url.searchParams.set('category', category);
   for (let attempt = 0; attempt < 3; attempt += 1) {
     const controller = new AbortController();
     let timeout;
@@ -107,16 +159,36 @@ function assertRowsWithinRequestedRange(rows, startTimestamp, endTimestamp, date
   }
 }
 
-export async function fetchTransactionsCsv({ dateFrom, dateTo, fetchImpl = fetch, limit = 10, sleep = sleepDefault, timeoutMs = AMAZON_REQUEST_TIMEOUT_MS, onPage = async () => {} } = {}) {
-  const startTimestamp = timestamp(dateFrom);
-  const endTimestamp = timestamp(dateTo, true);
+async function fetchStatusPartition({
+  statusFilter,
+  category,
+  defaultStatus,
+  startTimestamp,
+  endTimestamp,
+  dateFrom,
+  dateTo,
+  fetchImpl,
+  limit,
+  sleep,
+  timeoutMs,
+  onPage,
+  remainingLimit,
+}) {
   const rows = [];
-  const totalLimit = 5000;
   let total = null;
   for (let offset = 1; rows.length < (total ?? 1); offset += 1) {
-    if (rows.length >= totalLimit) throw new Error('Amazon transaction result exceeds 5000 rows');
-    const page = await fetchPage({ fetchImpl, startTimestamp, endTimestamp, offset, limit, timeoutMs });
-    const pageRows = page.tableRows || [];
+    if (rows.length >= remainingLimit) throw new Error('Amazon transaction result exceeds 5000 rows');
+    const page = await fetchPage({
+      fetchImpl,
+      startTimestamp,
+      endTimestamp,
+      offset,
+      limit,
+      timeoutMs,
+      statusFilter,
+      category,
+    });
+    const pageRows = (page.tableRows || []).map((row) => withDefaultStatus(row, defaultStatus));
     total = Number(page.tableMetadata?.numberOfRows ?? rows.length + pageRows.length);
     const diagnostic = pageDiagnostic({ page, offset, totalRows: total, rows: pageRows });
     await onPage(diagnostic);
@@ -125,6 +197,29 @@ export async function fetchTransactionsCsv({ dateFrom, dateTo, fetchImpl = fetch
     if (!pageRows.length || rows.length >= total) break;
     await sleep(500);
   }
-  const resultRows = rows.slice(0, total ?? rows.length);
-  return buildTransactionCsv(resultRows);
+  return rows.slice(0, total ?? rows.length);
+}
+
+export async function fetchTransactionsCsv({ dateFrom, dateTo, fetchImpl = fetch, limit = 10, sleep = sleepDefault, timeoutMs = AMAZON_REQUEST_TIMEOUT_MS, onPage = async () => {} } = {}) {
+  const startTimestamp = timestamp(dateFrom);
+  const endTimestamp = timestamp(dateTo, true);
+  const totalLimit = 5000;
+  const rows = [];
+  for (const partition of STATUS_PARTITIONS) {
+    const partitionRows = await fetchStatusPartition({
+      ...partition,
+      startTimestamp,
+      endTimestamp,
+      dateFrom,
+      dateTo,
+      fetchImpl,
+      limit,
+      sleep,
+      timeoutMs,
+      onPage,
+      remainingLimit: totalLimit - rows.length,
+    });
+    rows.push(...partitionRows);
+  }
+  return buildTransactionCsv(rows);
 }
