@@ -95,6 +95,23 @@ test('terminal batch failures are distinguished from resumable waits', async () 
   }
 });
 
+test('completes immediately when import batch is COMPLETED while background recalculation is PROCESSING', async () => {
+  let polls = 0;
+  const wait = load('waitForFinanceImport', 'async function extractSettlementDownloadCandidates', {
+    Date,
+    financeImportSleep: async () => { throw new Error('Must not sleep once import completed'); },
+    getJson: async () => {
+      polls += 1;
+      return { data: { status: 'COMPLETED', recalculationStatus: 'PROCESSING', processedRows: 2146 } };
+    },
+    extensionLogger: { logInfo: async () => {} },
+  });
+  const batch = await wait({ base: 'test', batchId: 'batch-recalc', context: {} });
+  assert.equal(polls, 1);
+  assert.equal(batch.status, 'COMPLETED');
+  assert.equal(batch.recalculationStatus, 'PROCESSING');
+});
+
 test('terminal failure clears the local resume pointer', async () => {
   let removed;
   const run = load('runImportTransactions', 'async function runImportSettlements', {

@@ -1345,7 +1345,7 @@ async function waitForFinanceImport({ base, batchId, token, context, kind = 'Fin
           elapsedSeconds: Math.floor((Date.now() - startedAt) / 1000),
         });
       }
-      if (["COMPLETED", "PARTIAL_FAILED", "FAILED"].includes(batch.status) && !(batch.status === 'COMPLETED' && recalcStatus === 'PROCESSING')) {
+      if (["COMPLETED", "PARTIAL_FAILED", "FAILED"].includes(batch.status)) {
         const message = batch.status !== 'COMPLETED' ? `${kind} import ${batch.status.toLowerCase()}`
           : recalcStatus === 'PARTIAL_FAILED' ? `${kind} profit recalculation partially failed` : null;
         if (message) throw Object.assign(new Error(message), { terminalBatch: true });
